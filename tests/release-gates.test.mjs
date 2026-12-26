@@ -15,6 +15,10 @@ import {
   signedOutGate, paragraphs, runGates, workspaceVersion,
   prelaunchWords, prelaunchCopyGate, signInOffered, fetchEngineIntegrities,
 } from '../scripts/release-gates.mjs';
+import { disableGitSigning } from './lib/unsigned-git.mjs';
+
+// The disposable repos tag and commit; a developer's signing config must not reach them.
+disableGitSigning();
 
 const V = '4.14.0';
 const git = (cwd, ...args) => execFileSync('git', args, { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();

@@ -19,8 +19,11 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { armLiveServerReaper, trackServerChild } from './lib/live-servers.mjs';
+import { disableGitSigning } from './lib/unsigned-git.mjs';
 
 armLiveServerReaper();
+// The disposable repos tag and commit; a developer's signing config must not reach them.
+disableGitSigning();
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const RELEASE_SCRIPT = path.join(REPO_ROOT, 'scripts', 'release.mjs');
