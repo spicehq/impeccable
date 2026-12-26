@@ -20,35 +20,42 @@
 // crates/core/src/browser/snapshot.rs (cargo xtask bundle checks the two
 // lists agree).
 const __SNAP_STYLE_PROPS = [
-  "animationIterationCount", "animationName", "animationTimingFunction",
-  "backdropFilter", "background", "backgroundClip", "backgroundColor",
-  "backgroundImage", "backgroundPosition", "backgroundSize", "blockSize",
-  "borderBottomColor", "borderBottomWidth", "borderBottomStyle",
+  "animationComposition", "animationDelay", "animationDirection", "animationDuration", "animationFillMode",
+  "animationIterationCount", "animationName", "animationPlayState", "animationTimeline", "animationTimingFunction",
+  "aspectRatio", "backdropFilter", "backfaceVisibility", "background", "backgroundClip",
+  "backgroundColor", "backgroundImage", "backgroundPosition", "backgroundRepeat", "backgroundSize",
+  "blockSize", "borderBottomColor", "borderBottomWidth", "borderBottomStyle",
   "borderLeftColor", "borderLeftWidth", "borderLeftStyle", "borderRadius",
   "borderRightColor", "borderRightWidth", "borderRightStyle",
   "borderTopColor", "borderTopWidth", "borderTopStyle", "bottom", "boxShadow",
-  "clip", "clip-path", "clipPath", "color", "content", "contentVisibility",
-  "cssFloat", "display", "filter", "float", "fontFamily", "fontSize",
+  "clip", "clip-path", "clipPath", "color", "colorScheme", "contain", "content",
+  "contentVisibility", "cssFloat", "cursor", "direction", "display", "filter", "flexWrap", "float",
+  "fontFamily", "fontFeatureSettings", "fontSize", "fontStretch",
   "fontStyle", "fontVariant", "fontVariantCaps", "fontWeight", "height",
   "hyphens", "inlineSize", "inset", "insetBlock", "insetBlockEnd",
   "insetBlockStart", "insetInline", "insetInlineEnd", "insetInlineStart",
-  "left", "letterSpacing", "lineHeight", "marginBottom", "marginLeft",
-  "marginRight", "marginTop", "maxHeight", "maxWidth", "minHeight", "minWidth",
-  "mixBlendMode", "objectFit", "objectPosition", "opacity", "outline",
+  "isolation", "left", "letterSpacing", "lineHeight", "marginBottom", "marginLeft",
+  "marginRight", "marginTop", "maskImage", "maxHeight", "maxWidth", "minHeight", "minWidth",
+  "mixBlendMode", "objectFit", "objectPosition", "opacity", "order", "outline",
   "outlineColor", "outlineOffset", "outlineStyle", "outlineWidth", "overflow",
-  "overflowX", "overflowY", "paddingBottom", "paddingLeft", "paddingRight",
-  "paddingTop", "pointerEvents", "position", "right", "textAlign",
+  "overflowClipMargin", "overflowX", "overflowY", "paddingBottom", "paddingLeft", "paddingRight",
+  "paddingTop", "perspective", "pointerEvents", "position", "right", "rotate",
+  "scale", "textAlign",
   "textDecoration", "textDecorationLine", "textIndent", "textOverflow",
-  "textShadow", "textTransform", "top", "transform", "transitionDuration",
-  "transitionProperty", "transitionTimingFunction", "verticalAlign",
+  "textShadow", "textTransform", "textWrap", "textWrapStyle", "top", "transform", "transitionDuration",
+  "transitionProperty", "transitionTimingFunction", "translate", "unicodeBidi",
+  "verticalAlign",
   "visibility", "webkitBackgroundClip", "webkitClipPath", "webkitHyphens",
-  "webkitTextFillColor", "whiteSpace", "width", "wordBreak", "zIndex",
+  "webkitLineClamp", "webkitMaskImage", "webkitTextFillColor",
+  "webkitTextStrokeColor", "webkitTextStrokeWidth", "whiteSpace", "width", "willChange", "wordBreak",
+  "wordSpacing", "zIndex",
 ];
 // `::before` / `::after` properties, recorded where `content` is set.
 const __SNAP_PSEUDO_PROPS = [
   "content", "position", "opacity", "display", "width", "height", "top",
   "right", "bottom", "left", "backgroundColor", "backgroundImage",
-  "background", "borderRadius", "transform", "visibility",
+  "background", "borderRadius", "transform", "visibility", "zIndex",
+  "translate", "scale", "rotate", "filter", "fontSize", "maskImage",
 ];
 // Pseudo-class states recorded per element (`el.matches(':name')`), so the
 // snapshot selector engine can answer `:checked` / `:disabled` / ... the way
@@ -84,6 +91,84 @@ function __snapTextRects(node, out) {
     range.detach?.();
   }
   return out;
+}
+
+// The prose blocks `straggler` reads, upper-cased as `tagName` is. Mirrors
+// STRAGGLER_TAGS in crates/core/src/browser/line_breaks.rs: the capture
+// measures the last two words only where the rule will read them.
+const __SNAP_LAST_WORD_TAGS = new Set(['P', 'LI', 'DD', 'BLOCKQUOTE', 'FIGCAPTION']);
+// renders_no_text in crates/foundation/src/browser/dom.rs, as
+// 10-probe.js#__rendersNoText reads it. Copied, not shared: the extension's
+// snapshot piece ships without 10-probe.js.
+const __SNAP_NO_TEXT_TAGS = new Set(['style', 'script', 'noscript', 'template']);
+const __SNAP_NO_CONTAINMENT_DISPLAYS = new Set([
+  'inline', 'inline flow', 'contents', 'table-row', 'table-row-group',
+  'table-header-group', 'table-footer-group', 'table-column',
+  'table-column-group', 'ruby', 'ruby-base', 'ruby-text',
+  'ruby-base-container', 'ruby-text-container',
+]);
+function __snapRendersNoText(el) {
+  if (__SNAP_NO_TEXT_TAGS.has(String(el.localName || '').toLowerCase())) return true;
+  const cs = getComputedStyle(el);
+  if (cs.display === 'none') return true;
+  return String(cs.contentVisibility || '').toLowerCase() === 'hidden'
+    && !__SNAP_NO_CONTAINMENT_DISPLAYS.has(String(cs.display || '').toLowerCase().trim());
+}
+
+// Dom::last_word_rects: the rects of the word before the last and of the
+// last word of `el`'s rendered text, each the lowest of that word's client
+// rects (a hyphenated word ends on its lower line). The text and the words
+// are the ones the Rust side reads (`words` in line_breaks.rs): text nodes
+// in document order, skipping subtrees `rendersNoText` says set no text,
+// split on white space, soft hyphens and zero-width spaces dropped. A word
+// may run across text nodes (`fil<em>ls.</em>`), so a Range spans them.
+// `null` when the text holds fewer than two words. The walk runs backward
+// from the last text node and stops at the space before the second word, so
+// a long block (or each `li` of a nested list) reads only its tail.
+function __snapLastWordRects(el, rendersNoText) {
+  function* textNodesBackward(node) {
+    for (let child = node.lastChild; child; child = child.previousSibling) {
+      if (child.nodeType === 3) yield child;
+      else if (child.nodeType === 1 && !rendersNoText(child)) yield* textNodesBackward(child);
+    }
+  }
+  // Rust's char::is_whitespace: JS \s less U+FEFF, plus U+0085.
+  const space = c => c === '\u0085' || (c !== '\uFEFF' && /\s/.test(c));
+  const ink = c => !space(c) && c !== '\u00AD' && c !== '\u200B';
+  // [node, offset] of each word's first and last inked character, last
+  // word first.
+  const words = [];
+  let end = null, start = null;
+  scan: for (const node of textNodesBackward(el)) {
+    const data = node.data;
+    for (let i = data.length - 1; i >= 0; i--) {
+      const c = data[i];
+      if (space(c)) {
+        if (end) { words.push([start, end]); end = start = null; if (words.length === 2) break scan; }
+      } else if (ink(c)) {
+        if (!end) end = [node, i + 1];
+        start = [node, i];
+      } else if (end) {
+        start = [node, i];
+      }
+    }
+  }
+  if (end && words.length < 2) words.push([start, end]);
+  if (words.length < 2) return null;
+  const lowest = ([s, e]) => {
+    const range = document.createRange();
+    range.setStart(s[0], s[1]);
+    range.setEnd(e[0], e[1]);
+    let best = null;
+    for (const r of range.getClientRects()) {
+      if (r.width >= 1 && r.height >= 1 && (!best || r.top >= best.top)) best = r;
+    }
+    range.detach?.();
+    return best;
+  };
+  const last = lowest(words[0]);
+  const before = lowest(words[1]);
+  return last && before ? [before, last] : null;
 }
 
 // getDirectTextRect(el) over rects already collected: their union, as
@@ -219,13 +304,79 @@ function __snapStyleRuleAppliesToLiveMatches(rule, matches) {
   }
 }
 
+// Dom::text_wrap_pretty_supported (crates/foundation/src/browser/dom.rs):
+// null where CSS.supports is missing, and the consumer then trusts the
+// computed style.
+function __snapTextWrapPrettySupported() {
+  if (typeof CSS === 'undefined' || typeof CSS.supports !== 'function') return null;
+  try { return CSS.supports('text-wrap', 'pretty') || CSS.supports('text-wrap-style', 'pretty'); }
+  catch { return null; }
+}
+
+// Dom::document_font_faces (crates/foundation/src/browser/dom.rs): each
+// face in document.fonts as [family, status], quotes stripped, one entry per
+// distinct pair. null where the FontFaceSet cannot be read.
+function __snapFontFaces() {
+  try {
+    if (typeof document === 'undefined' || !document.fonts || typeof document.fonts.forEach !== 'function') return null;
+    const seen = new Set();
+    const out = [];
+    document.fonts.forEach((face) => {
+      if (out.length >= 512) return;
+      const family = String(face.family || '').trim().replace(/^['"]|['"]$/g, '');
+      const status = String(face.status || '');
+      const key = family + '\u0000' + status;
+      if (!family || seen.has(key)) return;
+      seen.add(key);
+      out.push([family, status]);
+    });
+    return out;
+  } catch { return null; }
+}
+
+// Dom::rendered_faces (crates/foundation/src/browser/dom.rs): for each
+// face that heads the font-family of an element holding text, whether the
+// browser draws text in it at all, installed or loaded: a canvas measures a
+// probe string in "<face>", <generic> against <generic> alone for three
+// generics, and any difference means the face is drawn. Synchronous, so a
+// webfont still loading reads as not drawn (document.fonts says loading).
+// null where no 2D canvas is available.
+function __snapRenderedFaces() {
+  try {
+    const canvas = document.createElement('canvas');
+    const ctx = canvas.getContext && canvas.getContext('2d');
+    if (!ctx || typeof ctx.measureText !== 'function') return null;
+    const generic = new Set(['serif', 'sans-serif', 'monospace', 'cursive', 'fantasy', 'system-ui', 'ui-serif', 'ui-sans-serif', 'ui-monospace', 'ui-rounded', 'math', 'emoji', 'fangsong', '-apple-system', 'blinkmacsystemfont']);
+    const faces = [];
+    const seen = new Set();
+    const walker = document.createTreeWalker(document.body || document.documentElement, NodeFilter.SHOW_TEXT);
+    let steps = 0;
+    for (let node = walker.nextNode(); node && steps < 5000 && faces.length < 40; node = walker.nextNode()) {
+      steps++;
+      if (!node.nodeValue || !node.nodeValue.trim() || !node.parentElement) continue;
+      const stack = getComputedStyle(node.parentElement).fontFamily || '';
+      const first = stack.split(',').map((f) => f.trim().replace(/^['"]|['"]$/g, '')).find((f) => f && !generic.has(f.toLowerCase()));
+      if (!first || seen.has(first.toLowerCase())) continue;
+      seen.add(first.toLowerCase());
+      faces.push(first);
+    }
+    const probe = 'mmmmmmmmmmlliiWW@#0123456789';
+    const width = (font) => { ctx.font = font; return ctx.measureText(probe).width; };
+    return faces.map((face) => {
+      const quoted = '"' + face.replace(/["\\]/g, '') + '"';
+      const drawn = ['monospace', 'serif', 'sans-serif'].some((g) => width('72px ' + quoted + ', ' + g) !== width('72px ' + g));
+      return [face, drawn];
+    });
+  } catch { return null; }
+}
+
 function __snapConditionalCssRuleIsActive(rule) {
   const type = Number(rule?.type);
   const constructorName = rule?.constructor?.name || '';
   if (constructorName === 'CSSMediaRule' || type === 4) {
     const condition = rule.conditionText || rule.media?.mediaText || '';
-    if (!condition || typeof window.matchMedia !== 'function') return true;
-    try { return window.matchMedia(condition).matches; }
+    if (!condition || typeof matchMedia !== 'function') return true;
+    try { return matchMedia(condition).matches; }
     catch { return true; }
   }
   if (constructorName === 'CSSSupportsRule' || type === 12) {
@@ -420,7 +571,10 @@ function __snapLinkedStylesheetText() {
 
 // Every @keyframes rule, in document.styleSheets order (nested rules walked
 // breadth-first like 10-probe.js keyframes()); first rule per name wins.
-function __snapKeyframes() {
+// `keysOut`, when given, receives `[name, [keyText, ...]]` per rule, one
+// selector per recorded frame, so a reader knows which offsets each frame
+// sets.
+function __snapKeyframes(keysOut) {
   const out = [];
   const seen = new Set();
   for (const sheet of document.styleSheets) {
@@ -434,6 +588,7 @@ function __snapKeyframes() {
       if (rule.type !== 7 || seen.has(rule.name)) continue;
       seen.add(rule.name);
       const frames = [];
+      const keys = [];
       for (const frame of rule.cssRules || []) {
         const fs = frame.style;
         if (!fs) continue;
@@ -443,39 +598,86 @@ function __snapKeyframes() {
           decls.push([prop, fs.getPropertyValue(prop)]);
         }
         frames.push(decls);
+        keys.push(String(frame.keyText || ''));
       }
       out.push([rule.name, frames]);
+      if (keysOut) keysOut.push([rule.name, keys]);
     }
   }
   return out;
 }
 
-// Which recorded pseudo-class states each element carries: one document
-// query per state (cheap), instead of N x states `matches` calls.
-function __snapStates(ids) {
-  const states = new Map();
-  for (const name of __SNAP_STATE_PSEUDOS) {
-    let list;
-    try { list = document.querySelectorAll(':' + name); } catch { continue; }
-    for (const el of list) {
-      const id = ids.get(el);
-      if (!id) continue;
-      let arr = states.get(id);
-      if (!arr) { arr = []; states.set(id, arr); }
-      arr.push(name);
+// The properties every running animation and transition animates, per
+// target element id: `getAnimations()` entries that are running or still
+// pending, on an element rather than a pseudo-element. The document's list
+// leaves out targets inside shadow trees, so each captured shadow root adds
+// its own. `null` when the Web Animations API is missing or throws, which the
+// core reads as unknown.
+function __snapRunningAnimations(ids, shadowRoots = []) {
+  if (typeof document.getAnimations !== 'function') return null;
+  let animations;
+  try {
+    animations = document.getAnimations();
+    for (const root of shadowRoots) {
+      if (typeof root.getAnimations === 'function') animations = animations.concat(root.getAnimations());
     }
   }
-  // Custom elements without a definition (`:defined` is the common case;
-  // record its complement).
-  try {
-    for (const el of document.querySelectorAll(':not(:defined)')) {
-      const id = ids.get(el);
-      if (!id) continue;
-      let arr = states.get(id);
-      if (!arr) { arr = []; states.set(id, arr); }
-      arr.push('undefined');
+  catch { return null; }
+  const metadata = new Set(['offset', 'computedOffset', 'easing', 'composite']);
+  const out = new Map();
+  for (const animation of animations) {
+    let effect;
+    try {
+      if (animation.playState !== 'running' && !animation.pending) continue;
+      effect = animation.effect;
+    } catch { continue; }
+    if (!effect || effect.pseudoElement) continue;
+    const id = ids.get(effect.target);
+    if (!id) continue;
+    let props = out.get(id);
+    if (!props) { props = []; out.set(id, props); }
+    const add = (property) => {
+      const name = __snapCssPropertyName(String(property));
+      if (name && !props.includes(name)) props.push(name);
+    };
+    if (typeof animation.transitionProperty === 'string') add(animation.transitionProperty);
+    let frames = [];
+    try { frames = effect.getKeyframes?.() || []; }
+    catch { frames = []; }
+    for (const frame of frames) {
+      for (const property of Object.keys(frame)) {
+        if (!metadata.has(property)) add(property);
+      }
     }
-  } catch { /* older engines */ }
+  }
+  return out;
+}
+
+// Which recorded pseudo-class states each element carries: one query per
+// state (cheap), instead of N x states `matches` calls. A document query
+// does not reach into shadow trees, so each captured shadow root is asked
+// too: a disabled or checked control inside a web component has its state.
+function __snapStates(ids, shadowRoots = []) {
+  const states = new Map();
+  const scopes = [document, ...shadowRoots];
+  const record = (selector, name) => {
+    for (const scope of scopes) {
+      let list;
+      try { list = scope.querySelectorAll(selector); } catch { return; }
+      for (const el of list) {
+        const id = ids.get(el);
+        if (!id) continue;
+        let arr = states.get(id);
+        if (!arr) { arr = []; states.set(id, arr); }
+        arr.push(name);
+      }
+    }
+  };
+  for (const name of __SNAP_STATE_PSEUDOS) record(':' + name, name);
+  // Custom elements without a definition (`:defined` is the common case;
+  // record its complement). An engine without `:defined` throws, and the
+  // state is not recorded.
+  record(':not(:defined)', 'undefined');
   return states;
 }
 
@@ -544,7 +746,34 @@ function __createDrawableIO() {
   };
 }
 
+// What a point hits, looking inside open shadow roots: the document-level
+// calls stop at the host. The top is the innermost element; the stack has
+// each host's shadow stack spliced in front of it.
+function __snapDeepTop(x, y) {
+  let top = document.elementFromPoint(x, y);
+  while (top && top.shadowRoot) {
+    const inner = top.shadowRoot.elementFromPoint(x, y);
+    if (!inner || inner === top || inner.getRootNode() !== top.shadowRoot) break;
+    top = inner;
+  }
+  return top;
+}
+function __snapDeepStack(x, y) {
+  const stack = typeof document.elementsFromPoint === 'function' ? Array.from(document.elementsFromPoint(x, y)) : [];
+  const expanded = new Set();
+  for (let i = 0; i < stack.length; i++) {
+    const root = stack[i].shadowRoot;
+    if (!root || expanded.has(root)) continue;
+    expanded.add(root);
+    const inner = Array.from(root.elementsFromPoint(x, y)).filter(e => e.getRootNode() === root);
+    stack.splice(i, 0, ...inner);
+    i--;
+  }
+  return stack;
+}
+
 const __impeccableSnapshot = {
+  queryAll: __impeccableQueryAll,
   STYLE_PROPS: __SNAP_STYLE_PROPS,
   PSEUDO_PROPS: __SNAP_PSEUDO_PROPS,
   STATE_PSEUDOS: __SNAP_STATE_PSEUDOS,
@@ -577,6 +806,41 @@ const __impeccableSnapshot = {
       for (let i = kids.length - 1; i >= 0; i--) stack.push(kids[i]);
     }
 
+    // 1b. Open shadow trees, after every light-DOM element so light ids do
+    // not move. Their top-level nodes are nobody's child (`sh` names the
+    // host), so the core's document walks never reach them; the flat-tree
+    // walk the contrast surface reads does, through `as` and `ts`.
+    // Shadow trees are extra: a page whose light DOM fits the element budget
+    // still captures when its shadow trees do not. A tree that would cross
+    // the budget is dropped whole, and so is every tree after it.
+    const shadowHosts = new Map();
+    const shadowRoots = [];
+    shadowWalk: for (let i = 1; i < elements.length; i++) {
+      const host = elements[i];
+      let root = null;
+      try { root = host.shadowRoot; } catch { root = null; }
+      if (!root) continue;
+      const hostId = i;
+      const mark = elements.length;
+      const shadowStack = [];
+      const tops = root.children;
+      for (let k = tops.length - 1; k >= 0; k--) shadowStack.push(tops[k]);
+      while (shadowStack.length) {
+        const el = shadowStack.pop();
+        if (options.exclude && options.exclude(el)) continue;
+        if (elements.length >= maxElements) {
+          for (const dropped of elements.splice(mark)) ids.delete(dropped);
+          break shadowWalk;
+        }
+        ids.set(el, elements.length);
+        elements.push(el);
+        const kids = el.children;
+        for (let k = kids.length - 1; k >= 0; k--) shadowStack.push(kids[k]);
+      }
+      for (let k = 0; k < tops.length; k++) shadowHosts.set(tops[k], hostId);
+      shadowRoots.push(root);
+    }
+
     // 2. Intern style values.
     const strings = [];
     const stringIndex = new Map();
@@ -587,7 +851,8 @@ const __impeccableSnapshot = {
       return i;
     };
 
-    const states = __snapStates(ids);
+    const states = __snapStates(ids, shadowRoots);
+    const animated = __snapRunningAnimations(ids, shadowRoots);
     const els = new Array(elements.length - 1);
     for (let id = 1; id < elements.length; id++) {
       const el = elements[id];
@@ -598,6 +863,13 @@ const __impeccableSnapshot = {
       if (ns === undefined) { rec.n = 3; rec.nu = nsUri; } else if (ns !== 0) { rec.n = ns; }
       const parent = el.parentElement;
       if (parent) rec.p = ids.get(parent) || 0;
+      const shadowHost = shadowHosts.get(el);
+      if (shadowHost) rec.sh = shadowHost;
+      const slot = el.assignedSlot;
+      if (slot) {
+        const slotId = ids.get(slot);
+        if (slotId) rec.as = slotId;
+      }
       // childNodes: element ids, text data, CDATA as [data].
       const c = [];
       for (const n of el.childNodes) {
@@ -605,7 +877,12 @@ const __impeccableSnapshot = {
           const cid = ids.get(n);
           if (cid) c.push(cid);
         } else if (n.nodeType === 3) {
-          c.push(n.textContent || '');
+          const data = n.textContent || '';
+          c.push(data);
+          if (rec.ts === undefined && data.trim() && n.assignedSlot) {
+            const slotId = ids.get(n.assignedSlot);
+            if (slotId) rec.ts = slotId;
+          }
         } else if (n.nodeType === 4) {
           c.push([n.textContent || '']);
         }
@@ -633,6 +910,7 @@ const __impeccableSnapshot = {
         __snapNum(el.clientWidth), __snapNum(el.clientHeight), __snapNum(el.clientLeft),
         __snapNum(el.scrollWidth), __snapNum(el.scrollLeft),
         __snapNum(el.offsetWidth), __snapNum(el.offsetHeight),
+        __snapNum(el.scrollHeight),
       ];
       rec.v = typeof el.checkVisibility === 'function'
         ? (el.checkVisibility({ checkOpacity: false, checkVisibilityCSS: true }) ? 1 : 0)
@@ -648,12 +926,18 @@ const __impeccableSnapshot = {
       const dtr = __snapDirectTextRectOf(own);
       if (dtr) rec.d = dtr;
       if (own.length) rec.dl = own.map(r => [r.x, r.y, r.width, r.height]);
+      if (__SNAP_LAST_WORD_TAGS.has(tag)) {
+        const lw = __snapLastWordRects(el, __snapRendersNoText);
+        if (lw) rec.lw = lw.map(__snapRect4);
+      }
       if (el.isContentEditable) rec.e = true;
       if (el.hidden) rec.h = true;
       if (typeof el.id !== 'string') rec.i = true;
       if (typeof el.className !== 'string') rec.k = true;
       const st = states.get(id);
       if (st) rec.st = st;
+      const an = animated && animated.get(id);
+      if (an && an.length) rec.an = an;
       if (tag === 'IMG' || tag === 'VIDEO' || tag === 'CANVAS' || tag === 'PICTURE') {
         rec.md = {
           nw: el.naturalWidth || 0, nh: el.naturalHeight || 0,
@@ -662,6 +946,12 @@ const __impeccableSnapshot = {
           h: typeof el.height === 'number' ? el.height : 0,
           cur: el.currentSrc || '', src: typeof el.src === 'string' ? el.src : '',
         };
+        // `complete` separates an image whose fetch failed from one the
+        // browser has not requested yet; both have a naturalWidth of 0.
+        if (tag === 'IMG' && typeof el.complete === 'boolean') rec.md.cp = el.complete;
+        // `readyState` 2 or more: a frame is decoded, so the video paints a
+        // picture even where its poster failed or is still loading.
+        if (tag === 'VIDEO' && typeof el.readyState === 'number') rec.md.rs = el.readyState;
       }
       els[id - 1] = rec;
     }
@@ -675,18 +965,24 @@ const __impeccableSnapshot = {
       const v = body.innerText;
       bodyInnerText = typeof v === 'string' ? v : null;
     }
+    const keyframeKeys = [];
     const snapshot = {
       v: 1,
       textLines: true,
       hostname: location.hostname,
+      pathname: location.pathname || '',
       quirks: document.compatMode === 'BackCompat',
       innerWidth: window.innerWidth,
       innerHeight: window.innerHeight,
       scrollX: window.scrollX,
       scrollY: window.scrollY,
       html: docClone.outerHTML,
-      keyframes: __snapKeyframes(),
+      keyframes: __snapKeyframes(keyframeKeys),
+      keyframeKeys,
       linkedCss: __snapLinkedStylesheetText(),
+      prettyWrap: __snapTextWrapPrettySupported(),
+      fontFaces: __snapFontFaces(),
+      renderedFaces: __snapRenderedFaces(),
       styleProps: __SNAP_STYLE_PROPS,
       pseudoProps: __SNAP_PSEUDO_PROPS,
       strings,
@@ -696,6 +992,8 @@ const __impeccableSnapshot = {
       bodyInnerText,
       hits: options.hits || [],
     };
+    if (animated) snapshot.anim = true;
+    snapshot.shadow = true;
     const json = JSON.stringify(snapshot);
     if (json.length > maxBytes) {
       return { error: `snapshot is ${json.length} bytes (limit ${maxBytes})` };
@@ -716,14 +1014,19 @@ const __impeccableSnapshot = {
   // Answer the core's pending questions from the live page.
   answer(needs, capture) {
     const facts = { hits: [] };
+    // A hit in a shadow tree the capture dropped (over the element budget)
+    // answers with the nearest captured host, as the document-level calls do.
+    const hitId = (el) => {
+      while (el && !capture.ids.get(el)) el = el.getRootNode().host || null;
+      return this.idOf(el, capture);
+    };
     for (const [x, y] of (needs && needs.hitTests) || []) {
-      const top = document.elementFromPoint(x, y);
-      const stack = typeof document.elementsFromPoint === 'function' ? document.elementsFromPoint(x, y) : [];
-      facts.hits.push({
-        x, y,
-        top: this.idOf(top, capture),
-        stack: [...stack].map(el => this.idOf(el, capture)).filter(Boolean),
-      });
+      const stack = [];
+      for (const el of __snapDeepStack(x, y)) {
+        const id = hitId(el);
+        if (id && !stack.includes(id)) stack.push(id);
+      }
+      facts.hits.push({ x, y, top: hitId(__snapDeepTop(x, y)), stack });
     }
     return facts;
   },

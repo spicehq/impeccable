@@ -19,11 +19,18 @@ const forceOptIn = eventName === 'workflow_dispatch';
 // the oracle job replays them against a source build.
 const RUST_PATTERNS = [
   /^crates\//,
+  /^\.cargo\//,
+  /^\.config\/nextest\.toml$/,
+  /^scripts\/(ci-rust-packages|lib\/rust-test-selection)\.mjs$/,
+  /^tests\/ci-rust-packages\.test\.mjs$/,
   /^Cargo\.(toml|lock)$/,
   /^rust-toolchain\.toml$/,
   /^browser-bundle\//,
-  /^tests\/oracle\//,
+  /^tests\/oracle\/(vectors\/|golden\/detect-|workspaces\/detect-config\/)/,
   /^\.github\/workflows\/ci\.yml$/,
+  // The journey lines table the engine includes, and the examples its test renders.
+  /^extension\/walks\/journey-lines\.js$/,
+  /^tests\/fixtures\/journey-lines-render\.json$/,
 ];
 const rustChanged = changedFiles.some((file) => RUST_PATTERNS.some((re) => re.test(file)));
 
@@ -37,6 +44,7 @@ const plan = isSchedule
     framework: true,
     cli_remote_e2e: false,
     live_e2e: true,
+    new_work_e2e: false,
     live_e2e_accept_cleanup: false,
     skill_behavior: false,
     live_svelte_adapter_deepseek: false,
@@ -50,6 +58,7 @@ const plan = isSchedule
     framework: forceDeterministic || matchesSuiteTriggers('framework', changedFiles),
     cli_remote_e2e: forceOptIn,
     live_e2e: forceOptIn || matchesSuiteTriggers('live-e2e', changedFiles),
+    new_work_e2e: forceOptIn || matchesSuiteTriggers('new-work-e2e', changedFiles),
     live_e2e_accept_cleanup: forceOptIn || matchesSuiteTriggers('live-e2e-accept-cleanup', changedFiles),
     skill_behavior: forceOptIn || matchesSuiteTriggers('skill-behavior', changedFiles),
     live_svelte_adapter_deepseek: forceOptIn || matchesSuiteTriggers('live-svelte-adapter-deepseek', changedFiles),

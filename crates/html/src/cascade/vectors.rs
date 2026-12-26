@@ -14,6 +14,7 @@ use super::values::{
     css_prop_to_camel, extract_static_color, normalize_static_css_value, parse_static_color,
     split_css_list, split_css_tokens, static_color_to_css, StyleValues,
 };
+use impeccable_core::checks::measures::ROOT_FONT_SIZE_PX;
 use impeccable_core::color::Rgba;
 use impeccable_core::js;
 use impeccable_core::vectors::{decode, encode, Js};
@@ -173,6 +174,7 @@ fn meta_from(j: &Js) -> Option<DeclMeta> {
     Some(DeclMeta {
         important: truthy(get(j, "important")),
         inline: truthy(get(j, "inline")),
+        layer: 0,
         specificity: [s(0), s(1), s(2)],
         order: get(j, "order").map(to_number).unwrap_or(f64::NAN) as i64,
     })
@@ -234,6 +236,7 @@ pub fn call(module: &str, fn_name: &str, args: &[Value]) -> Option<Value> {
                 &custom,
                 parent.as_ref(),
                 current.as_ref(),
+                ROOT_FONT_SIZE_PX,
             ))
         }
         "parseStaticAnimation" => {

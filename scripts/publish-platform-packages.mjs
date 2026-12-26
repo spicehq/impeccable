@@ -8,6 +8,7 @@
  *   bun run release:platform-packages            # publish every target not yet on npm
  *   bun run release:platform-packages -- --dry-run
  *   bun run release:platform-packages -- --target linux-x64
+ *   bun run release:platform-packages -- --tag beta   # publish to the beta dist-tag
  *
  * For each target it downloads the release binary and its .sha256 sidecar
  * (the sidecar is required here: nothing unverified is ever published),
@@ -37,6 +38,7 @@ import {
   binaryName,
   readEngineVersion,
 } from './fetch-engine.mjs';
+import { patchTgzMode, tgzEntries } from './lib/archive-patch.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const NPM_REGISTRY = (process.env.NPM_REGISTRY || 'https://registry.npmjs.org').replace(/\/$/, '');
@@ -77,6 +79,39 @@ export function stagePackage({ target, version, binary, template, license, outDi
   fs.chmodSync(binPath, 0o755);
   fs.writeFileSync(path.join(dir, 'LICENSE'), license);
   return dir;
+}
+
+/**
+ * Pack a staged platform package into a .tgz and guarantee Unix targets ship
+ * `package/bin/impeccable` with mode 0755. Release jobs run on Windows for
+ * code signing, where `fs.chmodSync(binPath, 0o755)` cannot set Unix execute
+ * bits and `npm publish` would otherwise pack 0644 (failing under extractors
+ * like mise that preserve tarball permissions).
+ */
+export function packPackage(dir, { target }) {
+  const res = spawnSync('npm', ['pack', '--silent'], {
+    cwd: dir,
+    encoding: 'utf-8',
+    shell: process.platform === 'win32',
+  });
+  if (res.status !== 0) {
+    throw new Error(`npm pack failed in ${dir} (exit ${res.status}): ${(res.stderr || '').trim()}`);
+  }
+  const filename = (res.stdout || '').trim().split(/\r?\n/).pop();
+  const tgzPath = filename ? path.join(dir, filename) : '';
+  if (!filename || !filename.endsWith('.tgz') || !fs.existsSync(tgzPath)) {
+    throw new Error(`npm pack produced no tarball in ${dir} (stdout: ${JSON.stringify((res.stdout || '').trim())})`);
+  }
+  if (!target.startsWith('windows-')) {
+    const entryName = `package/bin/${binaryName(target)}`;
+    const { tgz } = patchTgzMode(fs.readFileSync(tgzPath), (n) => n === entryName, 0o755);
+    fs.writeFileSync(tgzPath, tgz);
+    const entry = tgzEntries(fs.readFileSync(tgzPath)).find((e) => e.name === entryName);
+    if (!entry || (entry.mode & 0o777) !== 0o755) {
+      throw new Error(`${packageName(target)} tarball entry ${entryName} has mode ${entry ? entry.mode.toString(8) : 'missing'}, expected 755`);
+    }
+  }
+  return tgzPath;
 }
 
 async function download(url) {
@@ -137,23 +172,33 @@ function npmWhoami() {
   return res.stdout.trim();
 }
 
-function npmPublish(dir, { dryRun }) {
-  const args = ['publish', '--access', 'public', '--registry', NPM_REGISTRY];
+function npmPublish(tgzPath, { dryRun, tag }) {
+  const args = ['publish', path.basename(tgzPath), '--access', 'public', '--registry', NPM_REGISTRY];
+  // A release publishes to `beta`; promotion moves `latest` (REN-2841).
+  if (tag) args.push('--tag', tag);
   if (dryRun) args.push('--dry-run');
-  const res = spawnSync('npm', args, { cwd: dir, stdio: 'inherit' });
-  if (res.status !== 0) throw new Error(`npm publish failed in ${dir} (exit ${res.status})`);
+  const res = spawnSync('npm', args, { cwd: path.dirname(tgzPath), stdio: 'inherit', shell: process.platform === 'win32' });
+  if (res.status !== 0) throw new Error(`npm publish failed for ${tgzPath} (exit ${res.status})`);
 }
 
 function parseArgs(argv) {
-  const opts = { targets: [], dryRun: false, force: false, keep: false };
+  const opts = { targets: [], dryRun: false, force: false, keep: false, tag: null };
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
     if (a === '--dry-run') opts.dryRun = true;
     else if (a === '--force') opts.force = true;
     else if (a === '--keep') opts.keep = true;
     else if (a === '--target') opts.targets.push(argv[++i]);
+    else if (a === '--tag') {
+      opts.tag = argv[++i];
+      // npm refuses a semver-shaped tag, and an empty one would publish to `latest`.
+      if (!opts.tag || !/^[a-z][a-z0-9-]*$/.test(opts.tag)) {
+        console.error(`--tag needs a dist-tag name such as beta (got ${JSON.stringify(opts.tag ?? '')})`);
+        process.exit(2);
+      }
+    }
     else if (a === '--help' || a === '-h') {
-      console.log('usage: publish-platform-packages.mjs [--dry-run] [--force] [--keep] [--target <os-arch>]...');
+      console.log('usage: publish-platform-packages.mjs [--dry-run] [--force] [--keep] [--tag <dist-tag>] [--target <os-arch>]...');
       process.exit(0);
     } else {
       console.error(`unknown argument: ${a}`);
@@ -191,8 +236,9 @@ export async function main(argv = process.argv.slice(2)) {
       const binary = await fetchVerifiedBinary(target, version, process.env.IMPECCABLE_DOWNLOAD_BASE);
       const template = JSON.parse(fs.readFileSync(path.join(ROOT, 'cli', 'platform-packages', target, 'package.json'), 'utf-8'));
       const dir = stagePackage({ target, version, binary, template, license, outDir });
-      console.log(`  ${name}: staged ${dir} (${binary.length} bytes, checksum verified)`);
-      npmPublish(dir, { dryRun: opts.dryRun });
+      const tgzPath = packPackage(dir, { target });
+      console.log(`  ${name}: packed ${path.basename(tgzPath)} (${binary.length} bytes, checksum verified)`);
+      npmPublish(tgzPath, { dryRun: opts.dryRun, tag: opts.tag });
       results.push({ target, status: opts.dryRun ? 'dry-run' : 'published' });
     }
   } finally {

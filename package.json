@@ -1,8 +1,8 @@
 {
   "name": "impeccable",
-  "version": "4.1.0",
+  "version": "4.13.21",
   "author": "Paul Bakaus",
-  "description": "Design skills, commands, and anti-pattern detection for AI coding agents",
+  "description": "The bar for what you ship when you build with AI agents: skills, CLI and detector for your coding agent",
   "keywords": [
     "design",
     "frontend",
@@ -24,7 +24,14 @@
     "url": "git+https://github.com/pbakaus/impeccable.git"
   },
   "engines": {
-    "node": ">=22.18.0"
+    "node": ">=18.19.0"
+  },
+  "devEngines": {
+    "runtime": {
+      "name": "node",
+      "version": ">=22.18.0",
+      "onFail": "warn"
+    }
   },
   "type": "module",
   "bin": {
@@ -32,6 +39,7 @@
   },
   "files": [
     "cli/bin/",
+    "skill/scripts/engine-checksums.txt",
     "LICENSE"
   ],
   "scripts": {
@@ -41,6 +49,7 @@
     "build:release": "bun run build:skills:release && mkdir -p build/_data && rm -rf build/_data/dist && cp -R dist build/_data/dist",
     "build:extension": "node scripts/build-extension.js",
     "package:vscode": "bun run build:skills && cd dist/vscode && bunx --package @vscode/vsce@3.9.2 vsce package --no-dependencies",
+    "try-branch": "node scripts/try-branch.mjs",
     "fetch:engine": "node scripts/fetch-engine.mjs",
     "clean": "rm -rf dist build",
     "rebuild": "bun run clean && bun run build",
@@ -59,33 +68,38 @@
     "test:new-work-e2e": "node scripts/run-tests.mjs new-work-e2e",
     "test:live-e2e-agent": "node scripts/run-tests.mjs live-e2e-agent",
     "test:skill-behavior": "node scripts/run-tests.mjs skill-behavior",
+    "test:skill-activation": "node scripts/run-tests.mjs skill-activation",
     "test:skill-workflow": "node scripts/run-tests.mjs skill-workflow",
     "test:live-svelte-adapter-deepseek": "node scripts/run-tests.mjs live-svelte-adapter-deepseek",
+    "test:live-vue-accept": "node scripts/run-tests.mjs live-vue-accept",
+    "test:rust-changed": "node scripts/test-rust-changed.mjs",
     "smoke:hooks": "node scripts/smoke-provider-hooks.mjs",
     "audit": "bun audit --audit-level=moderate",
     "prepack": "cp README.md README.repo.md && cp README.npm.md README.md",
     "postpack": "cp README.repo.md README.md && rm README.repo.md",
+    "prepublishOnly": "node scripts/check-pro-rules.mjs",
     "release:skill": "node scripts/release.mjs skill",
     "release:cli": "node scripts/release.mjs cli",
     "release:ext": "node scripts/release.mjs extension",
     "release:engine": "node scripts/release.mjs engine",
     "release:platform-packages": "node scripts/publish-platform-packages.mjs",
     "check:engine-release": "node scripts/check-engine-release.mjs",
+    "check:pro-rules": "node scripts/check-pro-rules.mjs",
     "build:component-review": "bun scripts/build-component-review.mjs"
   },
   "optionalDependencies": {
-    "@impeccable/cli-darwin-arm64": "0.1.6",
-    "@impeccable/cli-darwin-x64": "0.1.6",
-    "@impeccable/cli-linux-x64": "0.1.6",
-    "@impeccable/cli-linux-arm64": "0.1.6",
-    "@impeccable/cli-windows-x64": "0.1.6"
+    "@impeccable/cli-darwin-arm64": "0.1.56",
+    "@impeccable/cli-darwin-x64": "0.1.56",
+    "@impeccable/cli-linux-x64": "0.1.56",
+    "@impeccable/cli-linux-arm64": "0.1.56",
+    "@impeccable/cli-windows-x64": "0.1.56"
   },
   "devDependencies": {
     "@ai-sdk/anthropic": "^4.0.7",
     "@ai-sdk/google": "^4.0.8",
     "@ai-sdk/openai": "^4.0.7",
     "@anthropic-ai/claude-agent-sdk": "^0.3.165",
-    "@anthropic-ai/sdk": "^0.126.0",
+    "@anthropic-ai/sdk": "^1.2.0",
     "@babel/parser": "^8.0.4",
     "ai": "^7.0.14",
     "archiver": "^8.0.0",

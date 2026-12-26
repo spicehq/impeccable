@@ -148,6 +148,8 @@ This is a test skill body.`;
     transformers.transformClaudeCode(skills, DIST_DIR, patterns);
     transformers.transformGemini(skills, DIST_DIR, patterns);
     transformers.transformCodex(skills, DIST_DIR, patterns);
+    transformers.transformOmp(skills, DIST_DIR, patterns);
+    transformers.transformDevin(skills, DIST_DIR, patterns);
     transformers.transformAntigravity(skills, DIST_DIR, patterns);
 
     // Verify Cursor outputs
@@ -253,6 +255,32 @@ Do not redesign the approved crop.`;
     expect(cursorAgent).not.toContain('maxTurns:');
   });
 
+  test('integration: subagents keep every tool unless a harness can deny some (#1328)', () => {
+    // A `tools` allowlist cuts a subagent off from MCP tools. Writers declare
+    // nothing and inherit everything; a reviewer denies writes where the
+    // harness documents a denylist (Claude Code) and inherits elsewhere.
+    fs.mkdirSync(path.join(TEST_DIR, 'skill/agents'), { recursive: true });
+    fs.writeFileSync(path.join(TEST_DIR, 'skill/SKILL.src.md'), '---\nname: test-skill\ndescription: A test skill\n---\n\nBody.');
+    fs.writeFileSync(path.join(TEST_DIR, 'skill/agents/reviewer.md'), '---\nname: reviewer\ndescription: Reviews a build\ndisallowed-tools: Write, Edit, NotebookEdit\nmodel: inherit\n---\n\nReview only.');
+    fs.writeFileSync(path.join(TEST_DIR, 'skill/agents/writer.md'), '---\nname: writer\ndescription: Writes assets\nmodel: inherit\n---\n\nWrite assets.');
+
+    const DIST_DIR = path.join(TEST_DIR, 'dist');
+    const { skills } = utils.readSourceFiles(TEST_DIR);
+    const patterns = utils.readPatterns(TEST_DIR);
+    transformers.transformClaudeCode(skills, DIST_DIR, patterns);
+    transformers.transformCursor(skills, DIST_DIR, patterns);
+
+    const read = (rel) => fs.readFileSync(path.join(DIST_DIR, rel), 'utf-8');
+    const claudeReviewer = read('claude-code/.claude/agents/reviewer.md');
+    expect(claudeReviewer).toContain('disallowedTools: Write, Edit, NotebookEdit');
+    expect(claudeReviewer).not.toContain('tools: ');
+    expect(read('claude-code/.claude/agents/writer.md')).not.toMatch(/^(tools|disallowedTools):/m);
+
+    // Cursor enforces read-only itself; the denylist still marks the reviewer.
+    expect(read('cursor/.cursor/agents/reviewer.md')).toContain('readonly: true');
+    expect(read('cursor/.cursor/agents/writer.md')).not.toContain('readonly:');
+  });
+
   test('integration: verify transformations are correct', () => {
     const skillContent = `---
 name: audit
@@ -345,18 +373,22 @@ Please audit {{target}} for technical quality. Ask {{model}} for help.`;
     transformCodexSpy.mockRestore();
   });
 
-  test('should include agents and kiro transformers', () => {
+  test('should include agents, omp, devin, and kiro transformers', () => {
     const { skills } = utils.readSourceFiles(TEST_DIR);
     const patterns = utils.readPatterns(TEST_DIR);
     const DIST_DIR = path.join(TEST_DIR, 'dist');
 
     // These should not throw
     transformers.transformAgents(skills, DIST_DIR, patterns);
+    transformers.transformOmp(skills, DIST_DIR, patterns);
+    transformers.transformDevin(skills, DIST_DIR, patterns);
     transformers.transformGitHub(skills, DIST_DIR, patterns);
     transformers.transformKiro(skills, DIST_DIR, patterns);
 
     // Verify outputs
     expect(fs.existsSync(path.join(DIST_DIR, 'agents/.agents/skills'))).toBe(true);
+    expect(fs.existsSync(path.join(DIST_DIR, 'omp/.omp/skills'))).toBe(true);
+    expect(fs.existsSync(path.join(DIST_DIR, 'devin/.devin/skills'))).toBe(true);
     expect(fs.existsSync(path.join(DIST_DIR, 'github/.github/skills'))).toBe(true);
     expect(fs.existsSync(path.join(DIST_DIR, 'kiro/.kiro/skills'))).toBe(true);
   });
@@ -391,6 +423,14 @@ describe('skill scripts payload', () => {
     ]) {
       expect(names.has(expected)).toBe(true);
     }
+  });
+
+  test('ships the Windows launcher with CRLF line endings (#1098)', () => {
+    // cmd.exe cannot resolve `call :label` in an LF-only batch file, so the
+    // payload is CRLF whatever line endings this checkout holds.
+    const cmd = scripts.find((s) => s.name === 'impeccable.cmd');
+    expect(cmd.content).toContain('\r\n');
+    expect(cmd.content).not.toMatch(/(^|[^\r])\n/);
   });
 
   test('ships no engine entry points and no bundled detector', () => {
@@ -457,6 +497,7 @@ describe('degraded-mode fallback reference generation', () => {
       'documenter.md',
       'finish-reviewer.md',
       'manual-edit-applier.md',
+      'motion-reviewer.md',
     ]);
   });
 
@@ -467,6 +508,10 @@ describe('degraded-mode fallback reference generation', () => {
     expect(content).toContain('This harness has no subagent capability, so you are running this role inline.');
     // Distinctive phrase from the agent body proves the source body was inlined.
     expect(content).toContain('material_fixes');
+  });
+
+  test('the disclosure stays out of the output contract (#1245)', () => {
+    expect(readDegraded('codex', '.codex', 'manual-edit-applier')).toContain('outside the output contract');
   });
 
   test('generated fallbacks pass through provider-block compilation (codex keeps its block, others strip it)', () => {
@@ -530,6 +575,7 @@ describe('GitHub Copilot custom agent generation', () => {
       'impeccable-documenter.agent.md',
       'impeccable-finish-reviewer.agent.md',
       'impeccable-manual-edit-applier.agent.md',
+      'impeccable-motion-reviewer.agent.md',
     ]);
   });
 
@@ -573,6 +619,7 @@ describe('GitHub Copilot custom agent generation', () => {
       'documenter.md',
       'finish-reviewer.md',
       'manual-edit-applier.md',
+      'motion-reviewer.md',
     ]);
   });
 });
@@ -601,6 +648,7 @@ describe('Cursor subagent generation', () => {
       'impeccable-documenter.md',
       'impeccable-finish-reviewer.md',
       'impeccable-manual-edit-applier.md',
+      'impeccable-motion-reviewer.md',
     ]);
   });
 
@@ -617,9 +665,8 @@ describe('Cursor subagent generation', () => {
       expect(frontmatter).not.toContain('tools:');
       expect(frontmatter).not.toContain('effort:');
       expect(frontmatter).not.toContain('maxTurns:');
-      // The finish reviewer is the only role whose tool list has no Write or
-      // Edit; it reviews, the other three write.
-      if (name === 'impeccable-finish-reviewer.md') {
+      // Both reviewers omit Write and Edit; production roles can write.
+      if (name === 'impeccable-finish-reviewer.md' || name === 'impeccable-motion-reviewer.md') {
         expect(frontmatter).toContain('readonly: true');
       } else {
         expect(frontmatter).not.toContain('readonly:');
@@ -638,6 +685,49 @@ describe('Cursor subagent generation', () => {
   });
 });
 
+describe('Codex native agents (.codex/agents/*.toml)', () => {
+  const ROOT = process.cwd();
+  const CODEX_TEST_DIR = path.join(ROOT, 'test-tmp-codex-agents');
+  const DIST = path.join(CODEX_TEST_DIR, 'dist');
+  const AGENTS_DIR = path.join(DIST, 'agents', '.codex', 'agents');
+
+  beforeEach(() => {
+    if (fs.existsSync(CODEX_TEST_DIR)) fs.rmSync(CODEX_TEST_DIR, { recursive: true, force: true });
+    fs.mkdirSync(CODEX_TEST_DIR, { recursive: true });
+    const { skills } = utils.readSourceFiles(ROOT);
+    transformers.transformAgents(skills, DIST);
+  });
+
+  afterEach(() => {
+    if (fs.existsSync(CODEX_TEST_DIR)) fs.rmSync(CODEX_TEST_DIR, { recursive: true, force: true });
+  });
+
+  test('emits .codex/agents/<codex_name>.toml for every shipped agent', () => {
+    const files = fs.readdirSync(AGENTS_DIR).sort();
+    expect(files).toEqual([
+      'impeccable_asset_producer.toml',
+      'impeccable_documenter.toml',
+      'impeccable_finish_reviewer.toml',
+      'impeccable_manual_edit_applier.toml',
+      'impeccable_motion_reviewer.toml',
+    ]);
+  });
+
+  test('anchors scripts_path and reference_path to .agents/skills/impeccable', () => {
+    for (const name of fs.readdirSync(AGENTS_DIR)) {
+      const content = fs.readFileSync(path.join(AGENTS_DIR, name), 'utf-8');
+      expect(content).toContain(`name = "${name.replace(/\.toml$/, '')}"`);
+      expect(content).toContain('description = ');
+      expect(content).toContain('developer_instructions = ');
+      expect(content).not.toContain('{{');
+      expect(content).not.toMatch(/<!--\s*rule:/);
+    }
+    const assetProducer = fs.readFileSync(path.join(AGENTS_DIR, 'impeccable_asset_producer.toml'), 'utf-8');
+    expect(assetProducer).toContain('.agents/skills/impeccable/scripts');
+    expect(assetProducer).toContain('../../.agents/skills/impeccable/reference/component-review.md');
+  });
+});
+
 // Regression guard for the gap that shipped literal `{{scripts_path}}` inside
 // the Codex dists' nested agent .toml: three separate code paths emit an agent
 // body, and one of them skipped placeholder substitution and rule-marker
@@ -649,13 +739,13 @@ describe('agent bodies resolve placeholders on every surface that ships them', (
 
   // [emitted file, the scripts path that provider installs to]
   const SURFACES = [
-    // Nested Codex .toml: the skill install is the whole delivery for these.
+    // Nested Codex .toml (plugin packaging / manual config_file references).
     ['codex/.codex/skills/impeccable/agents/impeccable_asset_producer.toml', '.codex/skills/impeccable/scripts'],
     ['agents/.agents/skills/impeccable/agents/impeccable_asset_producer.toml', '.agents/skills/impeccable/scripts'],
     // Native agent files.
+    ['agents/.codex/agents/impeccable_asset_producer.toml', '.agents/skills/impeccable/scripts'],
     ['claude-code/.claude/agents/impeccable-asset-producer.md', '.claude/skills/impeccable/scripts'],
     ['github/.github/agents/impeccable-asset-producer.agent.md', '.github/skills/impeccable/scripts'],
-    ['grok/.grok/agents/impeccable-asset-producer.md', '.grok/skills/impeccable/scripts'],
     // Degraded fallback reference generated from the same agent definition.
     ['codex/.codex/skills/impeccable/reference/degraded/asset-producer.md', '.codex/skills/impeccable/scripts'],
   ];
@@ -668,7 +758,6 @@ describe('agent bodies resolve placeholders on every surface that ships them', (
     transformers.transformAgents(skills, DIST);
     transformers.transformClaudeCode(skills, DIST);
     transformers.transformGitHub(skills, DIST);
-    transformers.transformGrok(skills, DIST);
   });
 
   afterEach(() => {
@@ -683,6 +772,16 @@ describe('agent bodies resolve placeholders on every surface that ships them', (
     }
   });
 
+  // A markdown link resolves against its own file, so it differs per surface.
+  test('the asset producer links to component-review.md from every surface', () => {
+    for (const [relPath] of SURFACES) {
+      const file = path.join(DIST, relPath);
+      const match = fs.readFileSync(file, 'utf-8').match(/\[component-review\.md\]\(([^)]+)\)/);
+      expect(match).not.toBeNull();
+      expect(fs.existsSync(path.resolve(path.dirname(file), match[1]))).toBe(true);
+    }
+  });
+
   test('no emitted agent body carries an unresolved placeholder or a rule marker', () => {
     const synthetic = {
       name: 'impeccable',
@@ -693,7 +792,7 @@ describe('agent bodies resolve placeholders on every surface that ships them', (
           name: 'impeccable-synthetic',
           codexName: 'impeccable_synthetic',
           description: 'synthetic agent',
-          body: 'Run `{{scripts_path}}/impeccable embed-prompt` and ask {{model}}. <!-- rule:synthetic-marker -->',
+          body: 'Run `{{scripts_path}}/impeccable embed-prompt` and ask {{model}}. See [x.md]({{reference_path}}/x.md). <!-- rule:synthetic-marker -->',
         },
       ],
     };
@@ -719,5 +818,65 @@ describe('agent bodies resolve placeholders on every surface that ships them', (
     // The model name belongs to PROVIDER_PLACEHOLDERS and may change; what
     // this pins is that {{model}} resolved to something.
     expect(codexToml).toMatch(/and ask \S+\./);
+  });
+});
+
+describe('batch line endings', () => {
+  const dir = path.join(process.cwd(), 'test-tmp-batch-eol');
+
+  afterEach(() => fs.rmSync(dir, { recursive: true, force: true }));
+
+  test('toCrlf converts LF and leaves CRLF alone', () => {
+    expect(utils.toCrlf('a\nb\r\nc\n')).toBe('a\r\nb\r\nc\r\n');
+  });
+
+  test('findBatchFilesWithBareLf flags only batch files with a bare LF', () => {
+    fs.mkdirSync(path.join(dir, 'a', 'scripts'), { recursive: true });
+    fs.writeFileSync(path.join(dir, 'a', 'scripts', 'good.cmd'), '@echo off\r\ncall :x\r\n');
+    fs.writeFileSync(path.join(dir, 'a', 'scripts', 'bad.cmd'), '@echo off\r\ncall :x\n');
+    fs.writeFileSync(path.join(dir, 'a', 'scripts', 'impeccable'), '#!/bin/sh\nexit 0\n');
+    const bad = utils.findBatchFilesWithBareLf([dir, path.join(dir, 'missing')]);
+    expect(bad).toEqual([path.join(dir, 'a', 'scripts', 'bad.cmd')]);
+  });
+});
+
+describe('Pi distribution command prefix', () => {
+  const PI_TEST_DIR = path.join(process.cwd(), 'test-tmp-pi-prefix');
+
+  afterEach(() => fs.rmSync(PI_TEST_DIR, { recursive: true, force: true }));
+
+  test('rewrites user-facing /impeccable invocations to /skill:impeccable without breaking paths or other harnesses', () => {
+    const skills = [{
+      name: 'impeccable',
+      description: 'Design skill',
+      userInvocable: true,
+      body: [
+        'Run /impeccable doctor or `{{command_prefix}}impeccable hooks on`.',
+        'Commands: {{available_commands}}',
+        'Launcher: `{{scripts_path}}/impeccable context`',
+        'Docs: https://impeccable.style/impeccable',
+      ].join('\n'),
+      references: [{
+        name: 'routing',
+        content: 'When the user invokes `/impeccable` or `/impeccable foundations`, route to {{command_prefix}}impeccable polish.',
+      }],
+    }];
+
+    transformers.transformPi(skills, PI_TEST_DIR);
+    transformers.transformClaudeCode(skills, PI_TEST_DIR);
+
+    const piSkill = fs.readFileSync(path.join(PI_TEST_DIR, 'pi/.pi/skills/impeccable/SKILL.md'), 'utf-8');
+    expect(piSkill).toContain('Run /skill:impeccable doctor or `/skill:impeccable hooks on`.');
+    expect(piSkill).toContain('/skill:impeccable audit');
+    expect(piSkill).toContain('`.pi/skills/impeccable/scripts/impeccable context`');
+    expect(piSkill).toContain('https://impeccable.style/impeccable');
+    expect(piSkill).not.toMatch(/(?<![a-zA-Z0-9_./}>-])\/impeccable\b/);
+
+    const piRef = fs.readFileSync(path.join(PI_TEST_DIR, 'pi/.pi/skills/impeccable/reference/routing.md'), 'utf-8');
+    expect(piRef).toContain('When the user invokes `/skill:impeccable` or `/skill:impeccable foundations`, route to /skill:impeccable polish.');
+
+    const claudeSkill = fs.readFileSync(path.join(PI_TEST_DIR, 'claude-code/.claude/skills/impeccable/SKILL.md'), 'utf-8');
+    expect(claudeSkill).toContain('Run /impeccable doctor or `/impeccable hooks on`.');
+    expect(claudeSkill).not.toContain('/skill:impeccable');
   });
 });

@@ -13,6 +13,15 @@ use std::collections::BTreeMap;
 
 pub const PRODUCT_NAMES: [&str; 3] = ["PRODUCT.md", "Product.md", "product.md"];
 pub const DESIGN_NAMES: [&str; 3] = ["DESIGN.md", "Design.md", "design.md"];
+/// Internal env var set only by the CLI router (scrubbed at entry) pointing to
+/// a cached account-served `DESIGN.md` when the repository has no local file.
+pub const ACCOUNT_DESIGN_FILE_ENV: &str = "IMPECCABLE_ACCOUNT_DESIGN_FILE";
+/// Internal env var paired with [`ACCOUNT_DESIGN_FILE_ENV`] binding the cached
+/// file to the exact resolved `repo_root` so a target-resolution mismatch can
+/// never attach one repository's design to another.
+pub const ACCOUNT_DESIGN_REPO_ROOT_ENV: &str = "IMPECCABLE_ACCOUNT_DESIGN_REPO_ROOT";
+/// Human-readable source label for an account-served `DESIGN.md`.
+pub const ACCOUNT_DESIGN_LABEL: &str = "DESIGN.md (Impeccable account)";
 pub const FALLBACK_DIRS: [&str; 2] = [".agents/context", "docs"];
 pub const MONOREPO_MARKER_FILES: [&str; 4] = ["pnpm-workspace.yaml", "turbo.json", "nx.json", "lerna.json"];
 pub const MONOREPO_FALLBACK_PROJECT_DIRS: [&str; 2] = ["apps", "packages"];
@@ -78,7 +87,13 @@ pub struct Ctx {
     pub product_path: Option<String>,
     pub has_design: bool,
     pub design: Option<String>,
+    /// Original raw bytes from the local `DESIGN.md` read so sidecar
+    /// fingerprints reuse the exact same read (and preserve non-UTF-8 bytes).
+    pub design_bytes: Option<Vec<u8>>,
     pub design_path: Option<String>,
+    /// True when `design` came from the signed-in Impeccable account rather than
+    /// a local repository file (`design_path` stays `None`).
+    pub design_from_account: bool,
     pub context_dir: String,
     pub product_context_dir: Option<String>,
     pub design_context_dir: Option<String>,
@@ -88,14 +103,73 @@ pub struct Ctx {
     pub surface_brief_reason: &'static str,
     pub surface_brief_candidates: Vec<BriefSummary>,
     pub has_visual_implementation: bool,
+    /// The platform for this invocation: PRODUCT.md's, except that a native
+    /// value gives way to `web` for a web `--target` (#1644).
     pub platform: Option<String>,
+    /// PRODUCT.md's `## Platform` as declared.
+    pub declared_platform: Option<String>,
+    /// With no declared platform, the native platform the project's markers
+    /// (an iOS Xcode project, an Android app manifest, Flutter, React Native)
+    /// point to, and those markers. `platform` follows it.
+    pub inferred_platform: Option<(String, Vec<&'static str>)>,
     pub project_root: String,
     pub repo_root: String,
     pub is_monorepo: bool,
 }
 
+/// The catalog world id a DESIGN.md was seeded from: the `world:` line `impeccable world`
+/// writes into its frontmatter. `impeccable world` checks its own output with it, so the
+/// writer and every reader agree on one rule.
+pub fn seeded_world(design: Option<&str>) -> Option<String> {
+    let mut lines = design?.lines();
+    if lines.next()?.trim_end() != "---" {
+        return None;
+    }
+    for line in lines {
+        if line.trim_end() == "---" {
+            return None;
+        }
+        if let Some(value) = line.strip_prefix("world:") {
+            let id = value.trim().trim_matches(|c| c == '"' || c == '\'');
+            let ok = !id.is_empty() && id.len() <= 80 && id.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-');
+            return ok.then(|| id.to_string());
+        }
+    }
+    None
+}
+
 pub fn resolve_context_dir(cwd: &str, options: &TargetOptions, env: &Env) -> String {
     resolve_context(cwd, options, env).context_dir
+}
+
+/// Resolve context from raw CLI args the exact way `context` and `design-lookup`
+/// do, expanding bare workspace names via [`resolve_target_path`] first.
+/// `allow_short_t` matches `context` (`-t`) vs `design-lookup` (`--target` only).
+pub fn resolve_target_context(args: &[String], cwd: &str, env: &Env, allow_short_t: bool) -> Resolved {
+    let mut target: Option<String> = None;
+    let mut i = 0;
+    while i < args.len() {
+        let a = &args[i];
+        if a == "--target" || (allow_short_t && a == "-t") {
+            if let Some(next) = args.get(i + 1) {
+                if !next.is_empty() && !next.starts_with('-') {
+                    target = Some(next.clone());
+                    i += 2;
+                    continue;
+                }
+            }
+            i += 1;
+            continue;
+        }
+        if let Some(v) = a.strip_prefix("--target=") {
+            if !v.is_empty() {
+                target = Some(v.to_string());
+            }
+        }
+        i += 1;
+    }
+    let resolved_target = target.map(|t| resolve_target_path(cwd, &t, env));
+    resolve_context(cwd, &TargetOptions { target_path: resolved_target }, env)
 }
 
 /// JS: loadContext(cwd, options)
@@ -103,9 +177,43 @@ pub fn load_context(cwd: &str, options: &TargetOptions, env: &Env) -> Ctx {
     let resolved = resolve_context(cwd, options, env);
     let abs_cwd = jsp::resolve(cwd, &[]);
     let product = resolved.product_path.as_deref().and_then(safe_read);
-    let design = resolved.design_path.as_deref().and_then(safe_read);
-    let platform = extract_platform(product.as_deref());
+    let design_bytes = resolved.design_path.as_deref().and_then(|p| std::fs::read(p).ok());
+    let local_design = design_bytes
+        .as_deref()
+        .map(|bytes| String::from_utf8_lossy(bytes).into_owned());
+    let mut design_from_account = false;
+    let design = match local_design {
+        Some(d) => Some(d),
+        None if resolved.design_path.is_none() => {
+            let repo_matches = env
+                .get(ACCOUNT_DESIGN_REPO_ROOT_ENV)
+                .is_none_or(|expected| expected == &resolved.repo_root);
+            if repo_matches {
+                env.get(ACCOUNT_DESIGN_FILE_ENV)
+                    .filter(|p| !p.is_empty())
+                    .and_then(|p| safe_read(p))
+                    .filter(|d| !js_trim(d).is_empty())
+                    .map(|d| {
+                        design_from_account = true;
+                        d
+                    })
+            } else {
+                None
+            }
+        }
+        None => None,
+    };
+    let declared_platform = extract_platform(product.as_deref());
+    let native_evidence = crate::staleness::infer_native_platform(&resolved.project_root);
+    let inferred_platform = match (&declared_platform, &native_evidence) {
+        (None, Some((p, reasons))) => Some((p.to_string(), reasons.clone())),
+        _ => None,
+    };
+    let source_platform = declared_platform.clone().or_else(|| inferred_platform.as_ref().map(|(p, _)| p.clone()));
     let target = if has_target_option(options) { options.target_path.as_deref() } else { None };
+    let web_target = matches!(source_platform.as_deref(), Some("ios" | "android" | "adaptive"))
+        && target.is_some_and(|t| is_web_target(&jsp::resolve(&abs_cwd, &[t]), &resolved.repo_root));
+    let platform = if web_target { Some("web".to_string()) } else { source_platform };
     let sr = resolve_surface_brief(&resolved.project_root, target);
     let brief = sr.brief.clone();
     Ctx {
@@ -113,9 +221,17 @@ pub fn load_context(cwd: &str, options: &TargetOptions, env: &Env) -> Ctx {
         product_path: resolved.product_path.as_deref().map(|p| jsp::relative(&abs_cwd, &abs_cwd, p)),
         has_design: design.as_deref().map(|d| !d.is_empty()).unwrap_or(false),
         design_path: resolved.design_path.as_deref().map(|p| jsp::relative(&abs_cwd, &abs_cwd, p)),
+        design_from_account,
         context_dir: resolved.context_dir.clone(),
         product_context_dir: resolved.product_path.as_deref().map(jsp::dirname),
-        design_context_dir: resolved.design_path.as_deref().map(jsp::dirname),
+        design_context_dir: if design_from_account {
+            Some(
+                find_git_boundary_root(&resolved.repo_root, env)
+                    .unwrap_or_else(|| resolved.repo_root.clone()),
+            )
+        } else {
+            resolved.design_path.as_deref().map(jsp::dirname)
+        },
         has_surface_brief: brief.is_some(),
         surface_brief: brief.as_ref().map(|b| b.text.clone()),
         surface_brief_path: brief.as_ref().and_then(|b| b.path.as_deref()).map(|p| jsp::relative(&abs_cwd, &abs_cwd, p)),
@@ -130,13 +246,18 @@ pub fn load_context(cwd: &str, options: &TargetOptions, env: &Env) -> Ctx {
                 related_targets: b.related_targets.clone(),
             })
             .collect(),
-        has_visual_implementation: has_visual_implementation(&resolved.project_root),
+        // A native app's screens are its visual implementation, even though
+        // none of it is HTML or CSS.
+        has_visual_implementation: native_evidence.is_some() || has_visual_implementation(&resolved.project_root),
         platform,
+        declared_platform,
+        inferred_platform,
         project_root: resolved.project_root,
         repo_root: resolved.repo_root,
         is_monorepo: resolved.is_monorepo,
         product,
         design,
+        design_bytes,
     }
 }
 
@@ -208,10 +329,23 @@ pub struct TargetSelection {
     pub project_root: String,
     pub repo_root: String,
     pub target_candidates: Vec<TargetCandidate>,
+    /// Package workspaces left out for lacking a UI signal (#1014).
+    pub skipped_non_ui: usize,
 }
 
-/// JS: resolveTargetSelection
+/// JS: resolveTargetSelection. Offers only workspaces with a UI signal
+/// (#1014); see `discover_ui_target_candidates`.
 pub fn resolve_target_selection(cwd: &str, options: &TargetOptions, env: &Env) -> Option<TargetSelection> {
+    target_selection(cwd, options, env, true)
+}
+
+/// The same selection over every workspace, unfiltered. `doctor` sweeps all of
+/// them, UI or not.
+pub fn resolve_workspace_selection(cwd: &str, options: &TargetOptions, env: &Env) -> Option<TargetSelection> {
+    target_selection(cwd, options, env, false)
+}
+
+fn target_selection(cwd: &str, options: &TargetOptions, env: &Env, ui_only: bool) -> Option<TargetSelection> {
     if has_target_option(options) {
         return None;
     }
@@ -219,11 +353,20 @@ pub fn resolve_target_selection(cwd: &str, options: &TargetOptions, env: &Env) -
     if !project.is_monorepo || jsp::resolve(&project.project_root, &[]) != jsp::resolve(&project.repo_root, &[]) {
         return None;
     }
-    let cands = discover_target_candidates(&project.repo_root, env);
+    let (cands, skipped_non_ui) = if ui_only {
+        discover_ui_target_candidates(&project.repo_root, env)
+    } else {
+        (discover_target_candidates(&project.repo_root, env), 0)
+    };
     if cands.is_empty() {
         return None;
     }
-    Some(TargetSelection { project_root: project.project_root, repo_root: project.repo_root, target_candidates: cands })
+    Some(TargetSelection {
+        project_root: project.project_root,
+        repo_root: project.repo_root,
+        target_candidates: cands,
+        skipped_non_ui,
+    })
 }
 
 /// JS: resolveProject
@@ -462,21 +605,60 @@ pub fn is_ignored_workspace_discovery_dir(name: &str) -> bool {
 
 /// JS: discoverTargetCandidates
 pub fn discover_target_candidates(repo_root: &str, env: &Env) -> Vec<TargetCandidate> {
+    discover_candidate_roots(repo_root)
+        .into_iter()
+        .map(|c| build_target_candidate(repo_root, c.rel, c.root, env))
+        .collect()
+}
+
+/// The workspace candidates a target selection offers (#1014): every
+/// `projectRoots` match, plus the package-workspace and `apps/`/`packages/`
+/// candidates that show a UI signal (`has_ui_signal`). Returns the list and
+/// how many non-UI workspaces were left out. When the filter would leave no
+/// candidate at all, the unfiltered list comes back with a count of 0, so a
+/// monorepo the heuristic misreads still gets a choice.
+pub fn discover_ui_target_candidates(repo_root: &str, env: &Env) -> (Vec<TargetCandidate>, usize) {
+    let all = discover_candidate_roots(repo_root);
+    let kept: Vec<CandidateRoot> = all.iter().filter(|c| c.explicit || has_ui_signal(&c.root)).cloned().collect();
+    let (kept, skipped) = if kept.is_empty() {
+        (all, 0)
+    } else {
+        let skipped = all.len() - kept.len();
+        (kept, skipped)
+    };
+    let cands = kept.into_iter().map(|c| build_target_candidate(repo_root, c.rel, c.root, env)).collect();
+    (cands, skipped)
+}
+
+#[derive(Debug, Clone)]
+struct CandidateRoot {
+    rel: String,
+    root: String,
+    /// Named by an `.impeccable/config.json` `projectRoots` pattern, so never
+    /// filtered: the user picked it.
+    explicit: bool,
+}
+
+fn discover_candidate_roots(repo_root: &str) -> Vec<CandidateRoot> {
     // Map preserving insertion order; JS Map.set on an existing key keeps position.
     let mut order: Vec<String> = Vec::new();
-    let mut roots: BTreeMap<String, String> = BTreeMap::new();
-    let mut set = |rel: String, root: String| {
-        if !roots.contains_key(&rel) {
-            order.push(rel.clone());
-        }
-        roots.insert(rel, root);
+    let mut roots: BTreeMap<String, (String, bool)> = BTreeMap::new();
+    let mut set = |rel: String, root: String, explicit: bool| {
+        let was_explicit = match roots.get(&rel) {
+            Some((_, e)) => *e,
+            None => {
+                order.push(rel.clone());
+                false
+            }
+        };
+        roots.insert(rel, (root, explicit || was_explicit));
     };
     let groups = read_project_pattern_groups(repo_root);
-    for patterns in &groups {
+    for (gi, patterns) in groups.iter().enumerate() {
         for pattern in patterns {
             for root in discover_roots_for_pattern(repo_root, pattern) {
                 let rel = jsp::to_posix(&jsp::relative("/", repo_root, &root));
-                set(rel, root);
+                set(rel, root, gi == 0);
             }
         }
     }
@@ -490,36 +672,116 @@ pub fn discover_target_candidates(repo_root: &str, env: &Env) -> Vec<TargetCandi
                 }
                 let root = jsp::join(&[&base, &e.name]);
                 let rel = jsp::to_posix(&jsp::relative("/", repo_root, &root));
-                set(rel, root);
+                set(rel, root, false);
             }
         }
     }
-    let mut entries: Vec<(String, String)> = order
+    let mut entries: Vec<CandidateRoot> = order
         .into_iter()
         .filter(|rel| !rel.is_empty() && !rel.starts_with(".."))
         .filter(|rel| is_selectable_candidate(repo_root, rel, &groups))
         .map(|rel| {
-            let root = roots.get(&rel).cloned().unwrap();
-            (rel, root)
+            let (root, explicit) = roots.get(&rel).cloned().unwrap();
+            CandidateRoot { rel, root, explicit }
         })
         .collect();
-    entries.sort_by(|a, b| locale_compare(&a.0, &b.0));
+    entries.sort_by(|a, b| locale_compare(&a.rel, &b.rel));
     entries
-        .into_iter()
-        .map(|(rel, root)| {
-            let target_example = find_target_example(repo_root, &root);
-            let ctx = resolve_context(repo_root, &TargetOptions { target_path: Some(target_example.clone()) }, env);
-            TargetCandidate {
-                name: jsp::basename(&root),
-                path: rel,
-                target_example,
-                product_status: context_source_status(ctx.product_path.as_deref(), repo_root, &root),
-                product_path: context_source_path(ctx.product_path.as_deref(), repo_root),
-                design_status: context_source_status(ctx.design_path.as_deref(), repo_root, &root),
-                design_path: context_source_path(ctx.design_path.as_deref(), repo_root),
+}
+
+fn build_target_candidate(repo_root: &str, rel: String, root: String, env: &Env) -> TargetCandidate {
+    let target_example = find_target_example(repo_root, &root);
+    let ctx = resolve_context(repo_root, &TargetOptions { target_path: Some(target_example.clone()) }, env);
+    TargetCandidate {
+        name: jsp::basename(&root),
+        path: rel,
+        target_example,
+        product_status: context_source_status(ctx.product_path.as_deref(), repo_root, &root),
+        product_path: context_source_path(ctx.product_path.as_deref(), repo_root),
+        design_status: context_source_status(ctx.design_path.as_deref(), repo_root, &root),
+        design_path: context_source_path(ctx.design_path.as_deref(), repo_root),
+    }
+}
+
+/// Dependencies that mark a workspace as rendering a UI. Matched against the
+/// keys of `dependencies`, `devDependencies`, and `peerDependencies`.
+const UI_DEPENDENCIES: [&str; 32] = [
+    "react", "react-dom", "react-native", "@react-native/metro-config", "expo", "next", "gatsby",
+    "@remix-run/react", "react-router", "vue", "nuxt", "svelte", "@sveltejs/kit", "solid-js", "@solidjs/start",
+    "preact", "lit", "astro", "@angular/core", "@builder.io/qwik", "ember-source", "alpinejs", "htmx.org", "vite",
+    "storybook", "@11ty/eleventy", "@docusaurus/core", "vitepress", "electron", "@tauri-apps/api", "@ionic/core",
+    "@stencil/core",
+];
+const UI_DEPENDENCY_PREFIXES: [&str; 3] = ["@storybook/", "@remix-run/", "@react-router/"];
+/// Fixed paths that mark a UI entry: HTML entries, and the native app
+/// markers `staleness.rs` reads as native evidence plus Android manifests.
+/// `pubspec.yaml` is checked separately: every Dart package has one, so only
+/// a Flutter one counts (`is_flutter_pubspec`).
+const UI_ENTRY_PATHS: [&str; 10] = [
+    "index.html",
+    "public/index.html",
+    "src/index.html",
+    "ios/Podfile",
+    "ios/Runner.xcodeproj",
+    "android/build.gradle",
+    "android/build.gradle.kts",
+    "app/src/main/AndroidManifest.xml",
+    "src/main/AndroidManifest.xml",
+    "angular.json",
+];
+/// Directories listed one level deep (never recursed) for a UI or style file.
+const UI_SHALLOW_DIRS: [&str; 9] = ["", "src", "app", "pages", "components", "public", "static", "styles", "templates"];
+
+static FLUTTER_PUBSPEC_RE: Lazy<Regex> =
+    Lazy::new(|| Regex::new(r"(?m)^\s*(sdk:\s*flutter\b|flutter:\s*(#.*)?$)").unwrap());
+
+/// A pubspec that depends on the Flutter SDK or carries a `flutter:` section.
+/// A pure Dart package (models, CLI, API client) has neither.
+pub(crate) fn is_flutter_pubspec(body: &str) -> bool {
+    FLUTTER_PUBSPEC_RE.is_match(body)
+}
+
+/// Whether a package.json depends on a UI framework.
+pub(crate) fn has_ui_dependency(pkg: &Value) -> bool {
+    ["dependencies", "devDependencies", "peerDependencies"]
+        .iter()
+        .filter_map(|f| pkg.get(*f).and_then(|v| v.as_object()))
+        .flat_map(|deps| deps.keys())
+        .any(|k| UI_DEPENDENCIES.contains(&k.as_str()) || UI_DEPENDENCY_PREFIXES.iter().any(|p| k.starts_with(p)))
+}
+
+/// A workspace shows a UI signal when its package.json depends on a UI
+/// framework, it has its own PRODUCT.md or DESIGN.md, a fixed UI entry path
+/// exists (HTML entry, native app marker), or a one-level listing of the
+/// workspace root or a usual source dir holds a UI or style file (or an
+/// Xcode project). Every check is a read, a stat or a single directory
+/// listing, so the boot never walks a workspace tree (Tier-1 budget).
+pub fn has_ui_signal(root: &str) -> bool {
+    if read_json(&jsp::join(&[root, "package.json"])).is_some_and(|pkg| has_ui_dependency(&pkg)) {
+        return true;
+    }
+    if first_existing(root, &all_context_names()).is_some() {
+        return true;
+    }
+    if UI_ENTRY_PATHS.iter().any(|rel| exists(&jsp::join(&[root, rel]))) {
+        return true;
+    }
+    if safe_read(&jsp::join(&[root, "pubspec.yaml"])).is_some_and(|body| is_flutter_pubspec(&body)) {
+        return true;
+    }
+    UI_SHALLOW_DIRS.iter().any(|rel| {
+        let dir = if rel.is_empty() { root.to_string() } else { jsp::join(&[root, rel]) };
+        let Some(entries) = read_dir_entries(&dir) else { return false };
+        entries.iter().any(|e| {
+            let ext = jsp::extname(&e.name).to_lowercase();
+            if e.is_dir {
+                return rel.is_empty() && (ext == ".xcodeproj" || ext == ".xcworkspace");
             }
+            e.is_file
+                && (UI_EXTENSIONS.contains(&ext.as_str()) || STYLE_EXTENSIONS.contains(&ext.as_str()))
+                && !RE_MIN.is_match(&e.name.to_lowercase())
         })
-        .collect()
+    })
 }
 
 /// Approximation of `String.prototype.localeCompare` (ICU root collation) for
@@ -1122,6 +1384,59 @@ pub fn extract_platform(product: Option<&str>) -> Option<String> {
     None
 }
 
+/// What the nearest `package.json` (stopping at `stop_root`) says about whether
+/// code under `target_abs` belongs to a web UI package, a native package, a
+/// non-UI package, or has no `package.json` at all.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PackageUiKind {
+    WebUi,
+    Native,
+    NonUi,
+    NoPackage,
+}
+
+/// Inspect the nearest `package.json` from `target_abs` up to `stop_root`
+/// (only `target_abs` itself when it is a directory). Reuses the existing
+/// UI-framework dependency list and native-platform evidence checks.
+pub fn package_ui_kind(target_abs: &str, stop_root: &str) -> PackageUiKind {
+    let is_target_dir = is_dir(target_abs);
+    let mut dir = if is_target_dir { target_abs.to_string() } else { jsp::dirname(target_abs) };
+    loop {
+        if let Some(pkg) = read_json(&jsp::join(&[&dir, "package.json"])) {
+            if crate::staleness::has_native_evidence(&dir) {
+                return PackageUiKind::Native;
+            }
+            return if has_ui_dependency(&pkg) {
+                PackageUiKind::WebUi
+            } else {
+                PackageUiKind::NonUi
+            };
+        }
+        let parent = jsp::dirname(&dir);
+        if is_target_dir || !is_path_inside(&dir, stop_root) || parent == dir {
+            return PackageUiKind::NoPackage;
+        }
+        dir = parent;
+    }
+}
+
+/// #1644: whether `--target` is web code, so a native `## Platform` should not
+/// steer it. Web markup extensions always are; a js/ts file is when its nearest
+/// package.json (not above `stop_root`) has a UI dependency and no native
+/// evidence, and a directory is when its own package.json does (a walk up
+/// from a directory could pass native source, such as an Xcode app folder).
+pub fn is_web_target(target_abs: &str, stop_root: &str) -> bool {
+    let ext = jsp::extname(target_abs).to_lowercase();
+    if matches!(ext.as_str(), ".html" | ".htm" | ".vue" | ".svelte" | ".astro") {
+        return true;
+    }
+    let is_target_dir = is_dir(target_abs);
+    if !is_target_dir && !matches!(ext.as_str(), ".js" | ".jsx" | ".ts" | ".tsx" | ".mjs" | ".cjs") {
+        return false;
+    }
+    package_ui_kind(target_abs, stop_root) == PackageUiKind::WebUi
+}
+
 // ─── hasVisualImplementation ───────────────────────────────────────────────
 
 static RE_BLOCK_COMMENT: Lazy<Regex> = Lazy::new(|| Regex::new(r"(?s)/\*.*?\*/").unwrap());
@@ -1259,4 +1574,208 @@ pub fn has_visual_implementation(project_root: &str) -> bool {
     }
     let _ = is_dir;
     styled >= 3
+}
+
+#[cfg(test)]
+mod ui_target_tests {
+    use super::*;
+
+    struct Tmp(std::path::PathBuf);
+    impl Tmp {
+        fn new(tag: &str) -> Self {
+            let p = std::env::temp_dir().join(format!(
+                "impeccable-ui-targets-{}-{}-{}",
+                tag,
+                std::process::id(),
+                std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+            ));
+            std::fs::create_dir_all(&p).unwrap();
+            Tmp(p)
+        }
+        fn root(&self) -> String {
+            self.0.to_string_lossy().into_owned()
+        }
+        fn put(&self, rel: &str, body: &str) {
+            let abs = self.0.join(rel);
+            std::fs::create_dir_all(abs.parent().unwrap()).unwrap();
+            std::fs::write(abs, body).unwrap();
+        }
+    }
+    impl Drop for Tmp {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn env() -> Env {
+        Env::from([
+            ("HOME".to_string(), "/nonexistent-impeccable-home".to_string()),
+            ("USERPROFILE".to_string(), "/nonexistent-impeccable-home".to_string()),
+        ])
+    }
+
+    /// A Turborepo-style tree: three apps (one API), two UI packages, and
+    /// three tooling packages.
+    fn monorepo(t: &Tmp) {
+        t.put("package.json", r#"{"name":"mono","private":true,"workspaces":["apps/*","packages/*","tooling/*"]}"#);
+        t.put("apps/web/package.json", r#"{"name":"web","dependencies":{"next":"15.0.0","react":"19.0.0"}}"#);
+        t.put("apps/web/app/page.tsx", "export default function Page() { return null; }\n");
+        t.put("apps/api/package.json", r#"{"name":"api","dependencies":{"hono":"4.0.0"}}"#);
+        t.put("apps/api/src/index.ts", "export {};\n");
+        t.put("apps/static/package.json", r#"{"name":"static"}"#);
+        t.put("apps/static/index.html", "<!doctype html><title>s</title>\n");
+        t.put("packages/ui/package.json", r#"{"name":"@m/ui","peerDependencies":{"react":"^19"}}"#);
+        t.put("packages/stories/package.json", r#"{"name":"stories","devDependencies":{"@storybook/react":"8.0.0"}}"#);
+        t.put("packages/tsconfig/package.json", r#"{"name":"@m/tsconfig"}"#);
+        t.put(
+            "packages/eslint-config/package.json",
+            r#"{"name":"@m/eslint-config","dependencies":{"eslint-plugin-react":"7.0.0"}}"#,
+        );
+        t.put("packages/eslint-config/index.js", "module.exports = {};\n");
+        t.put("tooling/scripts/package.json", r#"{"name":"scripts"}"#);
+        t.put("tooling/scripts/src/run.ts", "export {};\n");
+    }
+
+    fn paths(cands: &[TargetCandidate]) -> Vec<&str> {
+        cands.iter().map(|c| c.path.as_str()).collect()
+    }
+
+    #[test]
+    fn ui_signal_reads_dependencies_html_and_styled_source() {
+        let t = Tmp::new("signal");
+        monorepo(&t);
+        t.put("packages/plain-css/package.json", r#"{"name":"plain-css"}"#);
+        t.put(
+            "packages/plain-css/src/theme.css",
+            ":root { --a: #fff; --b: #000; --c: #f00; }\nbody { color: var(--a); background: var(--b); }\n",
+        );
+        let r = t.root();
+        let at = |rel: &str| jsp::join(&[&r, rel]);
+        assert!(has_ui_signal(&at("apps/web")));
+        assert!(has_ui_signal(&at("apps/static")));
+        assert!(has_ui_signal(&at("packages/ui")));
+        assert!(has_ui_signal(&at("packages/stories")));
+        assert!(has_ui_signal(&at("packages/plain-css")));
+        // Native apps carry no web dependency or HTML entry (review on #1047).
+        t.put(
+            "apps/flutter/pubspec.yaml",
+            "name: flutter_app\ndependencies:\n  flutter:\n    sdk: flutter\n",
+        );
+        // A pure Dart package is not a UI (review on #1047).
+        t.put("packages/models/pubspec.yaml", "name: models\ndependencies:\n  json_annotation: ^4.0.0\n");
+        t.put("packages/models/lib/models.dart", "class User {}\n");
+        assert!(!has_ui_signal(&at("packages/models")));
+        t.put("apps/flutter/lib/main.dart", "void main() {}\n");
+        t.put("apps/ios/ios/Podfile", "platform :ios, '15.0'\n");
+        t.put("apps/swift/Demo.xcodeproj/project.pbxproj", "// pbx\n");
+        t.put("apps/android/app/src/main/AndroidManifest.xml", "<manifest/>\n");
+        t.put("apps/documented/PRODUCT.md", "# P\n");
+        for app in ["apps/flutter", "apps/ios", "apps/swift", "apps/android", "apps/documented"] {
+            assert!(has_ui_signal(&at(app)), "{}", app);
+        }
+        // No tree walk: styles nested below the first level do not count.
+        t.put("packages/deep/src/a/b/theme.css", ":root { --a: #fff; --b: #000; --c: #f00; }\n");
+        assert!(!has_ui_signal(&at("packages/deep")));
+        assert!(!has_ui_signal(&at("apps/api")));
+        assert!(!has_ui_signal(&at("packages/tsconfig")));
+        assert!(!has_ui_signal(&at("packages/eslint-config")));
+        assert!(!has_ui_signal(&at("tooling/scripts")));
+    }
+
+    #[test]
+    fn selection_offers_ui_workspaces_and_counts_the_rest() {
+        let t = Tmp::new("filter");
+        monorepo(&t);
+        let (cands, skipped) = discover_ui_target_candidates(&t.root(), &env());
+        assert_eq!(paths(&cands), ["apps/static", "apps/web", "packages/stories", "packages/ui"]);
+        assert_eq!(skipped, 4);
+        // The unfiltered list (doctor, bare-name resolution) is unchanged.
+        assert_eq!(discover_target_candidates(&t.root(), &env()).len(), 8);
+        let sel = resolve_target_selection(&t.root(), &TargetOptions::default(), &env()).unwrap();
+        assert_eq!((sel.target_candidates.len(), sel.skipped_non_ui), (4, 4));
+        let all = resolve_workspace_selection(&t.root(), &TargetOptions::default(), &env()).unwrap();
+        assert_eq!((all.target_candidates.len(), all.skipped_non_ui), (8, 0));
+    }
+
+    #[test]
+    fn native_app_beside_a_web_app_stays_listed() {
+        let t = Tmp::new("native");
+        monorepo(&t);
+        t.put("apps/mobile/pubspec.yaml", "name: mobile\nflutter:\n  uses-material-design: true\n");
+        t.put("apps/mobile/lib/main.dart", "void main() {}\n");
+        let (cands, skipped) = discover_ui_target_candidates(&t.root(), &env());
+        assert!(paths(&cands).contains(&"apps/mobile"));
+        assert!(paths(&cands).contains(&"apps/web"));
+        assert_eq!(skipped, 4);
+    }
+
+    #[test]
+    fn explicit_project_roots_are_never_filtered() {
+        let t = Tmp::new("explicit");
+        monorepo(&t);
+        t.put(".impeccable/config.json", r#"{"projectRoots":["tooling/*"]}"#);
+        let (cands, skipped) = discover_ui_target_candidates(&t.root(), &env());
+        let p = paths(&cands);
+        assert!(p.contains(&"tooling/scripts"));
+        assert!(p.contains(&"apps/web"));
+        assert!(!p.contains(&"packages/tsconfig"));
+        assert_eq!(skipped, 3);
+    }
+
+    #[test]
+    fn negated_project_roots_still_hide_a_workspace() {
+        let t = Tmp::new("negated");
+        monorepo(&t);
+        t.put(".impeccable/config.json", r#"{"projectRoots":["!packages/stories","!apps/static"]}"#);
+        let (cands, skipped) = discover_ui_target_candidates(&t.root(), &env());
+        assert_eq!(paths(&cands), ["apps/web", "packages/ui"]);
+        assert_eq!(skipped, 4);
+        let all = discover_target_candidates(&t.root(), &env());
+        assert!(!paths(&all).iter().any(|p| *p == "packages/stories" || *p == "apps/static"));
+    }
+
+    #[test]
+    fn no_ui_workspace_falls_back_to_the_full_list() {
+        let t = Tmp::new("fallback");
+        t.put("pnpm-workspace.yaml", "packages:\n  - \"packages/*\"\n");
+        t.put("package.json", r#"{"name":"mono","private":true}"#);
+        t.put("packages/core/package.json", r#"{"name":"core"}"#);
+        t.put("packages/tsconfig/package.json", r#"{"name":"tsconfig"}"#);
+        let (cands, skipped) = discover_ui_target_candidates(&t.root(), &env());
+        assert_eq!(paths(&cands), ["packages/core", "packages/tsconfig"]);
+        assert_eq!(skipped, 0);
+    }
+    #[test]
+    fn web_target_overrides_only_unambiguous_web_code() {
+        let t = Tmp::new("web-target");
+        let root = t.root();
+        let at = |rel: &str| jsp::join(&[&root, rel]);
+        t.put("a/index.html", "<p>x</p>");
+        t.put("web/package.json", r#"{"dependencies":{"next":"1"}}"#);
+        t.put("web/src/App.tsx", "");
+        t.put("rn/package.json", r#"{"dependencies":{"react-dom":"1","react-native":"1"}}"#);
+        t.put("rn/App.tsx", "");
+        t.put("expo/package.json", r#"{"dependencies":{"vite":"1","expo":"1"}}"#);
+        t.put("expo/App.tsx", "");
+        t.put("pod/package.json", r#"{"dependencies":{"next":"1"}}"#);
+        t.put("pod/ios/Podfile", "");
+        t.put("pod/App.tsx", "");
+        t.put("peer/package.json", r#"{"dependencies":{"react":"1"},"peerDependencies":{"react-native":"*"}}"#);
+        t.put("peer/Button.tsx", "");
+        t.put("sw/App.swift", "");
+        t.put("up/src/App.tsx", "");
+        assert!(is_web_target(&at("a/index.html"), &root));
+        assert!(is_web_target(&at("web/src/App.tsx"), &root));
+        assert!(is_web_target(&at("web"), &root));
+        // A directory only counts through its own package.json.
+        assert!(!is_web_target(&at("web/src"), &root));
+        assert!(!is_web_target(&at("rn/App.tsx"), &root));
+        assert!(!is_web_target(&at("expo/App.tsx"), &root));
+        assert!(!is_web_target(&at("pod/App.tsx"), &root));
+        assert!(!is_web_target(&at("peer/Button.tsx"), &root));
+        assert!(!is_web_target(&at("sw/App.swift"), &root));
+        // The only package.json sits above the stop root.
+        t.put("package.json", r#"{"dependencies":{"next":"1"}}"#);
+        assert!(!is_web_target(&at("up/src/App.tsx"), &at("up")));
+    }
 }

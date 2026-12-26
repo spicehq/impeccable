@@ -123,9 +123,58 @@ function createImpeccableOverlay({ extensionMode = false, antipatterns = [] } = 
     return spotlightBackdrop;
   }
 
+  function getStragglerLastLineRect(el) {
+    try {
+      const walker = document.createTreeWalker(el, NodeFilter.SHOW_TEXT);
+      const rects = [];
+      let node;
+      while ((node = walker.nextNode())) {
+        const parentTag = node.parentElement ? node.parentElement.tagName : '';
+        if (parentTag === 'SCRIPT' || parentTag === 'STYLE' || parentTag === 'NOSCRIPT') continue;
+        if (!node.nodeValue || !node.nodeValue.trim()) continue;
+        const range = document.createRange();
+        range.selectNodeContents(node);
+        for (const r of range.getClientRects()) {
+          if (r.width >= 1 && r.height >= 1) rects.push(r);
+        }
+      }
+      if (!rects.length) return el.getBoundingClientRect();
+      // Group fragments into visual lines (matching line_breaks.rs#share_a_row)
+      // and return the bottom-most line's union box.
+      const lines = [];
+      for (const q of rects) {
+        const hit = lines.find((l) => {
+          const overlap = Math.min(l.bottom, q.bottom) - Math.max(l.top, q.top);
+          const shorter = Math.min(l.height, q.height);
+          return shorter > 0 && overlap > shorter / 2;
+        });
+        if (hit) {
+          hit.left = Math.min(hit.left, q.left);
+          hit.top = Math.min(hit.top, q.top);
+          hit.right = Math.max(hit.right, q.right);
+          hit.bottom = Math.max(hit.bottom, q.bottom);
+          hit.width = hit.right - hit.left;
+          hit.height = hit.bottom - hit.top;
+        } else {
+          lines.push({
+            left: q.left, top: q.top, right: q.right, bottom: q.bottom,
+            width: q.width, height: q.height,
+          });
+        }
+      }
+      lines.sort((a, b) => a.top - b.top || a.left - b.left);
+      return lines[lines.length - 1];
+    } catch {
+      return el.getBoundingClientRect();
+    }
+  }
+
   function updateSpotlightClipPath() {
     if (!spotlightBackdrop || !spotlightTarget) return;
-    const r = spotlightTarget.getBoundingClientRect();
+    const ov = spotlightTarget._impeccableOverlay;
+    const r = ov && typeof ov._getRect === 'function'
+      ? ov._getRect()
+      : spotlightTarget.getBoundingClientRect();
     // Match the overlay's outer edge: element rect + 3px (2px overlay offset + 1px hairline)
     const inset = 3;
     const radius = 5; // outline border-radius (4) + hairline width (1)
@@ -192,7 +241,7 @@ function createImpeccableOverlay({ extensionMode = false, antipatterns = [] } = 
   function positionOverlay(overlay) {
     const el = overlay._targetEl;
     if (!el) return;
-    const rect = el.getBoundingClientRect();
+    const rect = typeof overlay._getRect === 'function' ? overlay._getRect() : el.getBoundingClientRect();
     if (overlay._isFixed) {
       // Viewport-relative coords for fixed targets
       overlay.style.top = `${rect.top - 2}px`;
@@ -204,7 +253,82 @@ function createImpeccableOverlay({ extensionMode = false, antipatterns = [] } = 
     }
     overlay.style.width = `${rect.width + 4}px`;
     overlay.style.height = `${rect.height + 4}px`;
+    // For straggler-only outlines (which wrap only the one-word last line),
+    // dock the tag in the open hole alongside the word (preferring the empty
+    // side inside the paragraph's own line box so it never covers the heading,
+    // the penultimate line, or a neighboring column); flip below and clamp
+    // within the viewport when tight (including expanded hover detail text).
+    if (overlay._isStragglerOnly && overlay._labelEl) {
+      const labelEl = overlay._labelEl;
+      const elRect = el.getBoundingClientRect();
+      const vw = window.innerWidth;
+      const pad = 8;
+      // Measure natural width of current label text before applying clamps.
+      labelEl.style.maxWidth = '';
+      labelEl.style.overflow = '';
+      labelEl.style.textOverflow = '';
+      const labelW = Math.max(labelEl.offsetWidth || 84, 84);
+      const roomInsideRight = elRect.right - rect.right;
+      const roomInsideLeft = rect.left - elRect.left;
+      const roomViewportRight = vw - (rect.right + pad);
+      const roomViewportLeft = rect.left - pad;
+      if (roomInsideRight >= labelW + 4 && roomViewportRight >= labelW) {
+        Object.assign(labelEl.style, {
+          left: 'calc(100% + 4px)', right: 'auto', top: '50%', bottom: 'auto',
+          transform: 'translateY(-50%)', borderRadius: '3px',
+        });
+      } else if (roomInsideLeft >= labelW + 4 && roomViewportLeft >= labelW) {
+        Object.assign(labelEl.style, {
+          left: 'auto', right: 'calc(100% + 4px)', top: '50%', bottom: 'auto',
+          transform: 'translateY(-50%)', borderRadius: '3px',
+        });
+      } else if (roomViewportRight >= labelW) {
+        Object.assign(labelEl.style, {
+          left: 'calc(100% + 4px)', right: 'auto', top: '50%', bottom: 'auto',
+          transform: 'translateY(-50%)', borderRadius: '3px',
+        });
+      } else if (roomViewportLeft >= labelW) {
+        Object.assign(labelEl.style, {
+          left: 'auto', right: 'calc(100% + 4px)', top: '50%', bottom: 'auto',
+          transform: 'translateY(-50%)', borderRadius: '3px',
+        });
+      } else {
+        const maxW = Math.max(120, vw - pad * 2);
+        const clampedW = Math.min(labelW, maxW);
+        const overlayLeft = rect.left - 2;
+        const desiredViewportLeft = Math.max(pad, Math.min(overlayLeft, vw - pad - clampedW));
+        const relLeft = Math.round(desiredViewportLeft - overlayLeft);
+        Object.assign(labelEl.style, {
+          left: `${relLeft}px`, right: 'auto', top: 'calc(100% + 2px)', bottom: 'auto',
+          transform: 'none', borderRadius: '3px',
+          maxWidth: `${maxW}px`, overflow: 'hidden', textOverflow: 'ellipsis',
+        });
+      }
+    }
   }
+
+  // Where an outline lives and which coordinates it takes. A modal <dialog>
+  // paints over everything outside its subtree, so live mode parks a popover
+  // (#impeccable-live-top-layer) inside the topmost open one; an outline
+  // whose target is in that dialog mounts there, in viewport coordinates
+  // because the host is a fixed box. Live fires an event of the same name on
+  // every move of the host, and every outline is placed again. Without live
+  // mode the lookup misses.
+  function placeOverlay(overlay) {
+    const host = document.getElementById('impeccable-live-top-layer');
+    const mount = host && host.parentNode.contains(overlay._targetEl) ? host : document.body;
+    if (overlay.parentNode !== mount) mount.appendChild(overlay);
+    overlay._isFixed = mount === host || isInFixedContext(overlay._targetEl);
+    overlay.style.position = overlay._isFixed ? 'fixed' : 'absolute';
+  }
+
+  document.addEventListener('impeccable-live-top-layer', () => {
+    for (const o of overlays) {
+      if (!o._targetEl) continue;
+      placeOverlay(o);
+      positionOverlay(o);
+    }
+  });
 
   function repositionOverlays() {
     for (const o of overlays) {
@@ -240,6 +364,7 @@ function createImpeccableOverlay({ extensionMode = false, antipatterns = [] } = 
       if (!overlay) continue;
       if (entry.isIntersecting) {
         overlay.style.display = '';
+        placeOverlay(overlay);
         positionOverlay(overlay);
         if (!overlay._revealed) {
           overlay._revealed = true;
@@ -291,20 +416,15 @@ function createImpeccableOverlay({ extensionMode = false, antipatterns = [] } = 
   const highlight = function(el, findings) {
     if (el._impeccableOverlay) detachOverlay(el._impeccableOverlay);
     const hasSlop = findings.some(f => RULE_CATEGORY[f.type || f.id] === 'slop');
+    const isStragglerOnly = findings.length > 0 && findings.every(f => (f.type || f.id) === 'straggler');
 
-    const fixed = isInFixedContext(el);
-    const rect = el.getBoundingClientRect();
     const outline = document.createElement('div');
     outline.className = 'impeccable-overlay';
     outline._targetEl = el;
-    outline._isFixed = fixed;
-    Object.assign(outline.style, {
-      position: fixed ? 'fixed' : 'absolute',
-      top: fixed ? `${rect.top - 2}px` : `${rect.top + scrollY - 2}px`,
-      left: fixed ? `${rect.left - 2}px` : `${rect.left + scrollX - 2}px`,
-      width: `${rect.width + 4}px`, height: `${rect.height + 4}px`,
-      zIndex: '99999', boxSizing: 'border-box',
-    });
+    outline._isStragglerOnly = isStragglerOnly;
+    outline._getRect = isStragglerOnly ? () => getStragglerLastLineRect(el) : () => el.getBoundingClientRect();
+    Object.assign(outline.style, { zIndex: '99999', boxSizing: 'border-box' });
+    if (isStragglerOnly) outline.style.borderRadius = '4px';
 
     // Build per-finding label entries: ✦ prefix for slop
     const entries = findings.map(f => {
@@ -388,6 +508,7 @@ function createImpeccableOverlay({ extensionMode = false, antipatterns = [] } = 
     }
 
     outline.appendChild(label);
+    outline._labelEl = label;
 
     // Start hidden; the IntersectionObserver will show it once the target is rendered
     outline.style.display = 'none';
@@ -413,6 +534,7 @@ function createImpeccableOverlay({ extensionMode = false, antipatterns = [] } = 
       } else {
         textSpan.textContent = entries.map(e => e.detail).join(' | ');
       }
+      if (outline._isStragglerOnly) positionOverlay(outline);
     };
     const onMouseLeave = () => {
       isHovered = false;
@@ -424,6 +546,7 @@ function createImpeccableOverlay({ extensionMode = false, antipatterns = [] } = 
       } else {
         textSpan.textContent = allText;
       }
+      if (outline._isStragglerOnly) positionOverlay(outline);
     };
     el.addEventListener('mouseenter', onMouseEnter);
     el.addEventListener('mouseleave', onMouseLeave);
@@ -432,7 +555,8 @@ function createImpeccableOverlay({ extensionMode = false, antipatterns = [] } = 
       el.removeEventListener('mouseleave', onMouseLeave);
     };
 
-    document.body.appendChild(outline);
+    placeOverlay(outline);
+    positionOverlay(outline);
     overlays.push(outline);
   };
 
@@ -573,7 +697,7 @@ function createImpeccableOverlay({ extensionMode = false, antipatterns = [] } = 
   // view first so positionOverlay reads the post-scroll rect).
   function highlightSelector(selector) {
     try {
-      const target = selector ? document.querySelector(selector) : null;
+      const target = selector ? __impeccableQueryAll(selector)[0] || null : null;
       if (!target) return;
       if (!isInViewport(target) && target.scrollIntoView) {
         target.scrollIntoView({ behavior: 'instant', block: 'center' });

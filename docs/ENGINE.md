@@ -22,7 +22,8 @@ ENGINE_VERSION          which engine release the launcher / npm shim download
 browser-bundle/         the page JS the in-page bundle is built from
 crates/
   cli          the `impeccable` binary: verb router, exit codes
-  common       Io handle (stdout/stderr/stdin/env/cwd), path + process helpers
+  common       Io handle (stdout/stderr/stdin/env/cwd), path + process helpers,
+               the HTTP/1.1 server core (`http`) behind every local server
   context      context, doctor, staleness, signals, concept-seed, pin, ...
   hook         the design hook (hook, hook-before-edit, hook-admin)
   live         live mode: server, wrap, accept, manual edits, Svelte/Vue
@@ -37,6 +38,10 @@ crates/
                every check takes in and hands back
   core         the rule logic: every `check_*` / `scan_*` and its heuristics,
                the browser rule adapters, the visual-contrast decisions
+  foundations-scan
+               the Foundations file checks over a `Source` (no fs, process
+               or clock): the CLI's disk source, and `scan_listing` over a
+               repository's tree listing for wasm hosts
   wasm         wasm-bindgen exports over `core` (the in-page bundle and the
                extension's offscreen core)
   bundle       the page JS plus the bundler: in-page bundle, extension
@@ -65,6 +70,16 @@ release there; `IMPECCABLE_BIN=target/release/impeccable bun run fetch:engine`
 copies a local build), then `target/release/impeccable`, so a plain
 `cargo build --release -p impeccable` is enough.
 
+Every local server the engine runs (`live-server`, the `serve-question`
+decision page, `component-review serve`) is built on `impeccable_common::http`:
+a `TcpListener`, one thread per connection, request parsing with a body cap,
+and responses that close their connection. The live server drives connections
+itself (turnstile ordering, SSE, parked polls); the other two take requests one
+at a time from `SerialServer`, so their handlers stay single-threaded while no
+connection waits on another to be read. That replaced tiny_http, whose 0.12
+pool could leave part of a browser's connection burst unanswered (#1071). Add
+new servers on the same core rather than another HTTP crate.
+
 The frozen function-level vectors in `tests/oracle/vectors/calls/` replay
 through `impeccable_core::vectors::call` (`cargo test -p impeccable-core`),
 which is the union of foundation's dispatch arms and the core's.
@@ -85,7 +100,8 @@ The same rules that run natively run in a page, compiled to WebAssembly.
    generated files. `crates/live/src/browser_assets.rs` embeds the bundle with
    `include_str!` and the live server hands it to the browser as `/detect.js`,
    so the binary has to carry it. `antipatterns.json` is the registry
-   (`[{ id, name, category, description }]`) that a consumer working from a
+   (`[{ id, name, category, description }]`, plus `severity` on a row that
+   declares one, such as `"advisory"`) that a consumer working from a
    source checkout or a repo tarball reads without a Rust toolchain, since
    `extension/detector/` is gitignored; impeccable.style counts and renders
    the rules from it.
@@ -195,6 +211,42 @@ registered rows after it (`registry::extend`, `registry::all_antipatterns`).
 never shadow a built-in rule. Registration is append-only and has no undo:
 a pack is a property of the process, not of a run.
 
+### Building a CLI with a pack
+
+The `impeccable` package also exports a library router: `run(args, io, pack)`.
+The open binary calls it with `InstalledPack::NONE`. A downstream workspace
+can depend on the `impeccable` and `impeccable-common` packages from this
+repository at the same Git tag and build its own binary named `impeccable`:
+
+```rust
+use impeccable::{run, InstalledPack};
+use impeccable_common::Io;
+use std::io::Write;
+
+fn main() {
+    let args = std::env::args().skip(1).collect::<Vec<_>>();
+    let mut io = Io::stdio();
+    let pack = InstalledPack {
+        rule_pack: Some(&my_rules::PACK),
+        static_rule_pack: Some(&my_rules::PACK),
+    };
+    let code = run(&args, &mut io, pack);
+    let _ = io.stdout.flush();
+    let _ = io.stderr.flush();
+    std::process::exit(code);
+}
+```
+
+`InstalledPack` aliases foundation's `RulePackSet<dyn StaticRulePack>`.
+The generic static hook keeps foundation independent of HTML's document
+model. Either hook may be absent; static-only rules declare their registry
+rows through `RulePack::registry` as well. The router registers those rows
+before dispatch and supplies the hooks to file, static HTML, URL (including
+shared sessions and CDP), and edit/Stop hook scans. Use namespaced rule ids;
+registration remains process-wide, idempotent for the same rows, and panics
+on collisions. No feature flags, source edits, or runtime loading are needed.
+The live overlay's embedded wasm remains a separate build (see above).
+
 ### The wasm `detect` feature
 
 `crates/wasm` builds with `--features detect` for hosts that cannot exec the
@@ -243,7 +295,10 @@ Two release kinds touch the runtime, in this order:
    pushes; `.github/workflows/release-engine.yml` builds the five targets and
    publishes the binaries with `.sha256` sidecars. The launcher, the npm shim
    and `impeccable install` download from
-   `github.com/pbakaus/impeccable/releases/download/engine-v<X>/`.
+   `github.com/pbakaus/impeccable/releases/download/engine-v<X>/` and verify
+   each binary against `skill/scripts/engine-checksums.txt`, never the
+   sidecar. After the release, `node scripts/check-engine-release.mjs --record`
+   rewrites that file; commit it with the `ENGINE_VERSION` bump.
 2. **npm platform packages**, then the **skill** and **CLI** releases, which
    `scripts/check-engine-release.mjs` gates on the engine release.
 
@@ -252,5 +307,8 @@ binary, so `bun run release:ext` is exempt from that gate. It does need
 `bun run build:extension` (and therefore a Rust toolchain and `wasm-pack`)
 before the zip is attached.
 
-CI runs the workspace build and tests (`rust`, `rust-windows`) and replays the
-oracle against a release build from the checkout under test.
+CI builds and tests the whole workspace on Linux and Windows (`rust`, `rust-windows`)
+and replays the oracle against a release build from the checkout under test.
+On macOS, `rust-macos` only type-checks every workspace target and runs the
+macOS-only `designer` and `loop_connect` tests; a green macOS job does not mean
+the full suite passed there.

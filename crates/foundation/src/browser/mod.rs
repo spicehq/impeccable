@@ -21,7 +21,7 @@ pub mod visual;
 
 use serde::{Deserialize, Serialize};
 
-pub use dom::{Dom, ElId, Rect};
+pub use dom::{Dom, DrawnBounds, ElId, GlyphEdges, GlyphEnd, GlyphStart, Rect};
 
 /// The `{ type, detail, severity?, ignoreValue? }` shape the overlay loop
 /// carries (`checkElement*DOM(el).map(f => ({ type: f.id, detail: f.snippet }))`).
@@ -51,8 +51,11 @@ impl BrowserFinding {
         }
     }
     /// `{ type: f.id, detail: f.snippet }` from a Section 3 hit.
+    /// The hit's own severity, when it carries one, travels with it.
     pub fn from_hit(hit: &crate::rules::types::RuleHit) -> Self {
-        BrowserFinding::new(hit.id.clone(), hit.snippet.clone())
+        let mut f = BrowserFinding::new(hit.id.clone(), hit.snippet.clone());
+        f.severity = hit.severity.clone();
+        f
     }
     /// `{ type: f.id, detail: f.snippet }` from a measures Finding.
     pub fn from_measure(f: &crate::css::measures::Finding) -> Self {
@@ -150,6 +153,13 @@ pub struct BrowserConfig {
     /// so every scan stage answers empty.
     #[serde(default)]
     pub skip_scan: bool,
+    /// When true, return every element a rule hits without folding repeats
+    /// into `(and N more)` or dropping duplicate elements via `SafeTagTextSeen`
+    /// / `DesignSeen`, and return an empty `collapsed` list so the visual
+    /// contrast pass checks every element. Defaults to false so CLI and normal
+    /// page scans stay unchanged.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unfold_repeats: bool,
     /// `window.__IMPECCABLE_CONFIG__?.designSystem`, raw.
     #[serde(default)]
     pub design_system: Option<serde_json::Value>,
@@ -157,6 +167,19 @@ pub struct BrowserConfig {
     /// applies `|| 80`).
     #[serde(default)]
     pub line_length_max: Option<serde_json::Value>,
+    /// Rules whose findings the host removes from the report after the scan
+    /// (the CLI's `ignoreRules`, a rule outside every requested `--scope`).
+    /// Read in any mode, and only where one rule's finding stands in for
+    /// another's: a finding nobody will see speaks for nothing (a
+    /// `low-contrast` finding that vanishing ink would let take the place of
+    /// the element's size findings). No finding is filtered by it here.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unreported_rules: Vec<String>,
+    /// Page URL (or pathname) supplied by the host when scanning a URL or
+    /// replaying a capture, used to distinguish inner content paths (`/blog/`,
+    /// `/docs/`, `/products/`, ...) from marketing heroes (REN-2693).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub page_url: Option<String>,
     /// The installed rule pack, when the host linked one in
     /// ([`crate::rule_pack`]). Not part of the JSON config: a pack is a Rust
     /// value, so it is skipped in both directions and a config parsed from
@@ -201,6 +224,19 @@ pub struct HiddenTextMeasure {
     #[serde(with = "crate::js::json_number")]
     pub hidden_chars: f64,
     pub hidden_samples: Vec<String>,
+    /// Text inside sliders that never started (every slide hidden), left
+    /// out of both counts: whether a visitor meets it is a question about
+    /// the capture, not the page (corpus decision r6-t6-hidden-scroll-linked).
+    /// Omitted from the JSON when zero.
+    #[serde(default, skip_serializing_if = "is_zero", with = "crate::js::json_number")]
+    pub unstarted_slider_chars: f64,
+    /// Up to three of those sliders' text, 40 characters each.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unstarted_slider_samples: Vec<String>,
+}
+
+fn is_zero(v: &f64) -> bool {
+    *v == 0.0
 }
 
 /// The result of `collectBrowserFindings()`: the group map in insertion
@@ -210,4 +246,11 @@ pub struct HiddenTextMeasure {
 pub struct CollectResult {
     pub groups: Vec<FindingGroup>,
     pub page_level: Vec<BrowserFinding>,
+    /// Elements whose `low-contrast` verdict another finding now counts
+    /// (` (and N more)`): copies collapsed onto the pair's reporting element
+    /// and copies the SAFE_TAGS dedupe counted. A later pass that scores
+    /// contrast by element (the visual-contrast analyses and pixel reads)
+    /// treats them as reported.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub collapsed: Vec<dom::ElId>,
 }

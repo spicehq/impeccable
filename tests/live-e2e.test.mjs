@@ -32,6 +32,7 @@ import {
   FAKE_VARIANT_FONT_WEIGHTS,
 } from './live-e2e/agent.mjs';
 import { createLlmAgent, resolveLlmAgentConfig } from './live-e2e/agents/llm-agent.mjs';
+import { devEnvView } from './lib/dev-keys.mjs';
 import { bootFixtureSession, ENGINE_BIN, ENGINE_MISSING_MESSAGE, FIXTURES_DIR, runEngineSync } from './live-e2e/session.mjs';
 import {
   assertApplyDockVisible,
@@ -56,10 +57,12 @@ import {
   installLiveQueryHelpers,
   isMountErrorCardVisible,
   openTunePanel,
+  closeTunePanel,
   pickElement,
   readComputedFontWeight,
   runLiveChromeBottomBarSmoke,
   setTuneRange,
+  typeConfigurePrompt,
   waitForApplyDockHidden,
   waitForBarHidden,
   waitForComputedFontWeight,
@@ -235,7 +238,7 @@ for (const { name, fixture } of fixtures) {
       if (agentMode === 'llm') {
         const llmConfig = resolveLlmAgentConfig({
           model: process.env.IMPECCABLE_E2E_LLM_MODEL,
-        });
+        }, devEnvView());
         agent = await createLlmAgent({
           config: llmConfig,
           log: (m) => t.diagnostic('[llm] ' + m),
@@ -275,7 +278,7 @@ for (const { name, fixture } of fixtures) {
       const domSelector = isInsert
         ? insertDomSelector
         : pickSelector;
-      const usesSvelteComponentPreview = fixtureUsesSvelteKitAdapter(fixture) || name === 'nuxt-vite7';
+      const usesSvelteComponentPreview = fixtureUsesSvelteKitAdapter(fixture);
       // Component previews mount every variant into the same node, so one
       // selector serves all three; the HTML/JSX paths keep a div per variant.
       const variantContentSelectorFor = (variantNum) => (isInsert
@@ -345,6 +348,8 @@ for (const { name, fixture } of fixtures) {
             });
             t.diagnostic(`Bar after pick: ${JSON.stringify(barText)}`);
           }
+
+          await typeConfigurePrompt(page, 'make it bolder');
 
           t.diagnostic('Clicking Go');
           await clickGo(page);
@@ -432,7 +437,7 @@ for (const { name, fixture } of fixtures) {
           );
           assert.doesNotMatch(after, /@scope \(\[data-impeccable-variant="1"\]\)/, 'Astro live CSS does not use raw @scope');
         } else {
-          assert.match(after, /<style data-impeccable-css="/, 'colocated <style> block present');
+          assert.match(after, /<(?:style|component is="style") data-impeccable-css="/, 'colocated <style> block present');
           assert.match(after, /@scope \(\[data-impeccable-variant="1"\]\)/, 'scoped CSS for variant 1');
           assert.match(after, /@scope \(\[data-impeccable-variant="2"\]\)/, 'scoped CSS for variant 2');
           assert.match(after, /@scope \(\[data-impeccable-variant="3"\]\)/, 'scoped CSS for variant 3');
@@ -781,6 +786,10 @@ for (const { name, fixture } of fixtures) {
           const applied = await setTuneRange(page, scenario.rangeLabel, scenario.rangeValue);
           assert.equal(applied, scenario.rangeValue, 'range knob took the requested value');
           await chooseTuneStep(page, scenario.stepsLabel, scenario.stepsOptionLabel);
+
+          t.diagnostic('Closing and reopening Tune before accepting the edited values');
+          await closeTunePanel(page);
+          await openTunePanel(page);
 
           t.diagnostic(`Accepting variant ${targetVariant} with tuned params`);
           await clickAccept(page, { expectedVariant: targetVariant });
@@ -1381,7 +1390,7 @@ for (const { name, fixture } of fixtures) {
         if (agentMode === 'llm') {
           const llmConfig = resolveLlmAgentConfig({
             model: process.env.IMPECCABLE_E2E_LLM_MODEL,
-          });
+          }, devEnvView());
           baseAgent = await createLlmAgent({
             config: llmConfig,
             log: (m) => t.diagnostic('[llm] ' + m),
@@ -1803,7 +1812,7 @@ async function createManualScenarioAgent(t, scenario = {}) {
 
   const llmConfig = resolveLlmAgentConfig({
     model: process.env.IMPECCABLE_E2E_LLM_MODEL,
-  });
+  }, devEnvView());
   const agent = await createLlmAgent({
     config: llmConfig,
     log: (m) => t.diagnostic('[llm] ' + m),
@@ -2035,6 +2044,12 @@ async function runManualEditStage(page, stage, { t, fixture, session, agentMode,
   }
 
   if (stage.refreshAfterApply) {
+    // The pre-reload checks above can pass on the overlay's in-page copy, so
+    // a reload is only meaningful once the dev server serves the applied
+    // source. Wait for that explicitly instead of racing its file watcher.
+    await waitForDevServerModules(page, tmp, stage.edits || [], {
+      timeout: agentMode === 'llm' ? 60_000 : 20_000,
+    });
     await page.reload({ waitUntil: 'domcontentloaded' });
     await waitForHandshake(page);
     for (const edit of stage.edits || []) {
@@ -2200,6 +2215,53 @@ function assertSourceMatches(tmp, file, pattern) {
     true,
     `source ${file} should match ${pattern}`,
   );
+}
+
+/**
+ * Poll the dev server until every source file an Apply stage edited is served
+ * with the applied copy, so a following reload cannot render a module the
+ * server transformed before the last write. Only texts present on disk are
+ * expected; a file the server does not serve under its source path (non-Vite
+ * frameworks) is skipped. A timeout here means the dev server never saw the
+ * final write, which a reload would report as missing copy.
+ */
+async function waitForDevServerModules(page, tmp, edits, { timeout = 20_000 } = {}) {
+  const expectedByFile = new Map();
+  for (const edit of edits) {
+    if (!edit.expectedSourceFile || !edit.expectedVisibleText) continue;
+    const texts = expectedByFile.get(edit.expectedSourceFile) || [];
+    texts.push(edit.expectedVisibleText);
+    expectedByFile.set(edit.expectedSourceFile, texts);
+  }
+  for (const [file, texts] of expectedByFile) {
+    const onDisk = readFileSync(join(tmp, file), 'utf-8');
+    const expected = texts.filter((text) => onDisk.includes(text));
+    if (expected.length === 0) continue;
+    const deadline = Date.now() + timeout;
+    let missing = expected;
+    for (;;) {
+      // Each request is bounded by what is left of the deadline, so a stalled
+      // dev server cannot hold this wait past its timeout.
+      const requestMs = Math.max(250, Math.min(5_000, deadline - Date.now()));
+      const result = await page.evaluate(async ({ url, requestMs }) => {
+        try {
+          const res = await fetch(url, { cache: 'no-store', signal: AbortSignal.timeout(requestMs) });
+          return res.ok ? { text: await res.text() } : { notServed: true };
+        } catch (err) {
+          return { error: String(err?.message || err) };
+        }
+      }, { url: '/' + file, requestMs }).catch((err) => ({ error: err.message }));
+      if (result.notServed) break;
+      if (typeof result.text === 'string') {
+        missing = expected.filter((text) => !result.text.includes(text));
+        if (missing.length === 0) break;
+      }
+      if (Date.now() > deadline) {
+        throw new Error(`dev server still serves a stale /${file} after Apply; missing ${JSON.stringify(missing)} although the file on disk has them`);
+      }
+      await page.waitForTimeout(100);
+    }
+  }
 }
 
 async function assertVisibleText(page, selector, text, { timeout = 20_000 } = {}) {

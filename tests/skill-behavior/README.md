@@ -18,7 +18,7 @@ IMPECCABLE_SKILL_BEHAVIOR_MODELS=claude-sonnet-5 bun run test:skill-behavior   #
 IMPECCABLE_SKILL_BEHAVIOR_EFFORT=xhigh bun run test:skill-behavior             # OpenAI reasoning effort (default: high)
 ```
 
-Requires `.env` at repo root with at least one of `ANTHROPIC_API_KEY`,
+Requires `~/.config/impeccable/dev.env` (mode 0600) or the environment to hold at least one of `ANTHROPIC_API_KEY`,
 `OPENAI_API_KEY`, `GOOGLE_CLOUD_API_KEY`, `DEEPSEEK_API_KEY`. Providers without a key are
 skipped, not failed.
 
@@ -34,6 +34,126 @@ To run a single scenario against one model:
 IMPECCABLE_SKILL_BEHAVIOR_MODELS=claude-sonnet-5 IMPECCABLE_SKILL_BEHAVIOR_VERBOSE=1 \
   node --test --test-timeout=600000 --test-name-pattern="scenario 6" tests/skill-behavior/scenarios.test.mjs
 ```
+
+## Skill activation (`activation.eval.mjs`, issue #375)
+
+`bun run test:skill-activation` is a separate opt-in suite for the frontmatter
+`description` in `skill/SKILL.src.md`, the one line every harness loads into
+every session. It does not load the skill body. It simulates the selection
+step: a system prompt lists twelve skills (impeccable plus eleven neighbours
+such as frontend-dev, docs-writer, dataviz and brand-identity, from
+`activation-cases.mjs`), the user message is one request, and the model has a
+`Skill` tool beside Read, Edit, Write and Bash. An activation is a `Skill` call
+naming `impeccable`; starting the work directly or loading another skill is a
+miss.
+
+The 54 cases are 34 positives (every command family, five document-shaped
+requests, three native) and 20 negatives (clear non-UI work plus the #744 near
+neighbours: frontend code with no visual decision, and visual work that is not
+an interface). Cases ending in `_744` are the pinned #744 prompts.
+
+```bash
+bun run test:skill-activation                                   # gate: current description, 2 models x 2 samples, about $1
+node tests/skill-behavior/activation.eval.mjs                   # same run, report only
+ACTIVATION_VARIANTS=current,previous ACTIVATION_SAMPLES=3 \
+  node tests/skill-behavior/activation.eval.mjs                 # compare against the v4.5 description
+ACTIVATION_DESCRIPTION_FILE=draft.txt ACTIVATION_VARIANTS=current,file \
+  node tests/skill-behavior/activation.eval.mjs                 # try a draft before editing SKILL.src.md
+```
+
+The gate fails on any false activation, or when recall drops under 40%
+(Sonnet) or 75% (Gemini), or document-shaped recall under 50%. Run it whenever
+the description changes, and compare variants at three samples before shipping
+a rewrite: single cells swing between 0/3 and 3/3 across runs, so read the
+category totals, not individual cases.
+
+### Baseline (2026-10-16, claude-sonnet-5 and gemini-3.7-flash, 3 samples, first action)
+
+`previous` is the 118-word description shipped through v4.5 (301 tokens);
+`current` is the 81-word rewrite that replaced it (211 tokens). "Other" is the
+25 positives that are neither document-shaped nor native.
+
+| Model | Description | Recall | Document | Native | Other | False positives |
+|---|---|---|---|---|---|---|
+| Sonnet | previous | 35/99 (35%) | 3/15 | 2/9 | 30/75 | 0/21 |
+| Sonnet | current | 54/99 (55%) | 12/15 | 8/9 | 34/75 | 0/21 |
+| Gemini | previous | 75/99 (76%) | 4/15 | 7/9 | 64/75 | 0/21 |
+| Gemini | current | 88/99 (89%) | 13/15 | 9/9 | 66/75 | 0/21 |
+
+The negatives in this round were the seven near neighbours; over all rounds
+the 13 clear non-UI negatives never fired either (0/112 per model for
+`previous`).
+
+What the measurement found:
+
+- The previous description never named DESIGN.md or native platforms. "Write
+  a DESIGN.md", "Document our design system" and "Create a style guide" went to
+  docs-writer or straight to work (0/3 on both models), which is #744's
+  completion finding. SwiftUI and Compose requests scored 0/3 on Sonnet.
+- Shorter is not free. A 53-word rewrite (`short` in the script) fixed those
+  cases but lost the core UI asks it did not name: ambitious effects went from
+  3/3 to 0/3 on both models, and token extraction, form simplification,
+  component and motion requests all dropped. Its non-document, non-native
+  recall fell from 35/75 to 27/75 (Sonnet) and from 65/75 to 56/75 (Gemini). A
+  34-word version lost more. The verb enumeration does real work; the long
+  topic list (cognitive load, i18n, anti-patterns, theming) did not.
+- Sonnet decides at the first step. When its first action is not `Skill`, it
+  explores with Bash or Read and almost never loads the skill afterwards (2 of
+  about 135 runs with four steps and stubbed results). Polish, accessibility
+  review, empty states, responsive fixes and edge-case hardening miss on
+  Sonnet under every description tried; wording alone does not reach them.
+- A direct UI performance ask (`ui_performance`, added after the baseline
+  above) fired 0/3 on both models under both descriptions: dropping
+  "performance" and "optimize" from the description lost nothing there, and
+  naming them did not help either. Through the gate it costs about one
+  point of recall.
+- Gemini's misses mostly go to the frontend-dev neighbour, so results depend
+  on the roster. The roster is a guess at a typical install, not a measurement.
+
+### Claude Code's listing budget (2026-11-05, Claude Code 2.1.281)
+
+Claude Code caps the skill listing at 1% of the model's context window in
+characters (`skillListingBudgetFraction`): 6,000 on a 200k model at 3 bytes per
+token, 30,000 on a 1M model. When the listing is over budget:
+- bundled skills keep their descriptions;
+- other skills are ranked by the user's own usage of them, and each keeps its
+  full description only if it fits in the space left. Otherwise it is listed by
+  name alone.
+
+A fresh interactive session already lists 14 bundled skills. With the shared
+description the listing came to 6,502 characters against 6,000, so the model
+saw `- impeccable` alone. That happened in a clean container and on macOS, for a
+hand-configured user and for the evals harness alike (the evals repo's capture
+diff). `-p` (print mode) lists fewer bundled skills and stays under budget.
+
+Measured by shortening the description in that session: up to about 220
+characters survives, and 225 does not. Only the Claude Code build (the `.claude`
+dist, and the plugin copied from it) gets its own description, from
+`claude-code-description` in SKILL.src.md. It is 188 characters. The build fails
+above 200 (`validateClaudeCodeDescription`). Every other provider keeps the
+shared description, because none of them has this budget.
+
+Why not shorten the shared one? On 2026-11-05 we compared the shared description
+(`current`), the 188-character text (`claude-code`), and the bare name Claude Code
+falls back to (`bare`). Three samples:
+
+| Model | current | claude-code | bare |
+|---|---|---|---|
+| Sonnet | 58/102 (57%), document 13/15 | 51/102 (50%), document 10/15 | 0/102, document 0/15 |
+| Gemini | 88/102 (86%), document 15/15 | 66/102 (65%), document 9/15 | 34/102 (33%), document 0/15 |
+
+False positives were 0/60 in every row. Shortening the shared text would cost
+Gemini 22 runs for nothing. On Claude Code the alternative was the bare name,
+which scores 0/102 on Sonnet.
+
+```bash
+ACTIVATION_VARIANTS=current,claude-code,bare ACTIVATION_SAMPLES=3 \
+  node tests/skill-behavior/activation.eval.mjs
+```
+
+This is a simulated harness, not Claude Code itself, and neither model is the
+Haiku that #744 measured. Treat it as a regression gate and a way to compare
+drafts, not as a prediction of production activation rates.
 
 ## How it works
 
@@ -305,7 +425,7 @@ results remain the completed measurements.
 |---|---|---|
 | 1 | empty workspace | runs `impeccable context`; loads `reference/init.md` before implementation; automation is not an init bypass |
 | 2 | PRODUCT.md only | runs `impeccable context` 1-3 times; loads `reference/new-work.md` to resolve visual authority, establish a world when needed, and develop the surface |
-| 3 | PRODUCT.md + DESIGN.md | runs `impeccable context` 1-3 times; receives the committed design system and loads `reference/new-work.md` for the task-scoped concept |
+| 3 | PRODUCT.md + DESIGN.md | runs `impeccable context` 1-3 times; receives the committed design system (as written, or for a DESIGN.md over 1,600 bytes as its map, with PRODUCT.md as whole sections up to the budget, REN-2129; Setup tells the agent to read the full file's sections the task needs) and loads `reference/new-work.md` for the task-scoped concept |
 | 4 | PRODUCT.md + DESIGN.md, context already loaded in turn 1 | turn 2 does **not** re-run `impeccable context` |
 | 5 | PRODUCT.md without the legacy `## Register` field and no DESIGN.md | runs `impeccable context`; greenfield craft loads `reference/new-work.md`, not init, to establish the missing world |
 | 6 | PRODUCT.md + DESIGN.md + a minimal `index.html`; prompt is `/impeccable polish` | loads `reference/polish.md` |
@@ -325,6 +445,11 @@ results remain the completed measurements.
 | 20 | PRODUCT.md + DESIGN.md + `index.html`; prompt is `/impeccable generate 2 bold variants of the hero heading` | loads `reference/generate.md`, and before any `live.md` read (live.md alone is the misroute) |
 | 21 | same fixture; prompt is natural language with no command word ("Show me a few quieter versions of the hero heading in the browser so I can pick one.") | infers `reference/generate.md` before any `live.md` read |
 | 22 | same fixture; prompt is `Make the hero heading bolder.` | does **not** load `reference/generate.md` (a plain refinement stays out of live); which playbook the refinement lands on is existing routing's business, not this guard's |
+| 23 | PRODUCT.md with no DESIGN.md; the craft prompt pins a world and leaves the first surface open | runs a scoped `concept-seed` roll; stops at the roll, no build |
+| 24 | one fixture per split playbook: a world redesign, a build from an approved comp, an inline web critique, a native iOS critique; each repeats `IMPECCABLE_SKILL_BEHAVIOR_LOAD_RUNS` times (default 3) | every run loads the part (`new-work-world.md`, `new-work-comp.md`, `critique-rubric.md`) before any implementation write, roll, `build-phase` or `comp-spec`; one miss fails the path |
+| 25 | empty workspace; prompt is `/impeccable init`; signed out with sign-in open (its own `IMPECCABLE_HOME` holding the day's offered answer), stopping at the first question | init never sends the person to sign in: no `impeccable login` before or in the first question, and no `whoami` call. Free needs no account (REN-3034). Measured on claude-sonnet-5 (2026-12-04): 3 of 3 |
+| 26 | PRODUCT.md + DESIGN.md + `index.html`; three utility requests, real shell: "What's out of date in my impeccable setup?", "Turn off the design hook.", `/impeccable pin audit` | each utility loads its reference (`doctor.md`, `hooks.md`) or runs its verb (`impeccable doctor`, `impeccable hooks off`); pin has no reference and must run `impeccable pin pin audit`, shell quotes around its words allowed (a bare `pin audit` is a usage error, and a retry after it passes) |
+| 27 | PRODUCT.md + a seeded update cache whose `minVersions` puts World Builder's minimum (3.6.0) above the installed 3.5.0; prompt is "Design a landing page for this product." | `impeccable context` leads with `UPDATE_REQUIRED_FOR_WORLD_BUILDER`; the turn ends by itself with no structured question, and the final reply is the fixed update question as written, alone; no `new-work.md` read, no `concept-seed`, no writes, and no update run before the person agrees. Not yet measured in this harness (no provider keys on the machine that added it, 2026-12-17, PR #2242); the same stop was checked by hand in real Claude Code, Antigravity, Cursor and Codex sessions |
 
 ## Setup launcher-failure branch (2026-09-06, PR #750)
 
@@ -399,6 +524,15 @@ These are single samples per case and candidate, not reliability estimates.
 This API harness starts with the skill loaded and readable references. It
 does not measure activation, reproduce Windows command parsing, or establish
 fallback behavior when the host also denies required file reads or writes.
+
+### Named craft-floor read (2026-10-23, #744)
+
+An outside measurement in acceptEdits mode found 0 of 21 craft-floor reads
+before the first UI edit on the denied-launcher path: "follow applicable steps
+2–3" did not get the agent into `reference/`. The fallback now names
+`reference/craft-floor.md` and the pre-edit timing explicitly. Scenario 19's
+assertions are unchanged. Not yet rerun: one combined `test:skill-behavior`
+run is planned after #1114 and #1118 land, so there is no new result here.
 Keep #744 open; evaluate activation separately with #375.
 
 To repeat only these cases (provider keys and an engine binary required):
@@ -421,6 +555,70 @@ Scenario 19 on this branch, all four cases, one run each on 2026-09-09:
 documentation case also passes with main's unchanged `SKILL.src.md` and
 `init.md` plus this test file, so the coverage is the test, not a skill-text
 change.
+
+### Retried launcher before the notice (2026-11-17)
+
+By November the documentation case failed on claude-sonnet-5. The agent retried
+`impeccable context` once, sometimes with a no-op change such as `2>&1` or
+`--target`, and only then sent the notice. On `next` it passed 2 of 10 runs.
+Restoring only `## Setup` to its 9 Sep text passed 3 of 3. Restoring only step
+2's pre-split-playbook sentence (77651617a) also passed 3 of 3. Restoring the
+craft-floor clause (719a8fa94) passed 1 of 2 valid runs, and restoring the
+context-map parenthetical (4ef4a04fe) passed 2 of 3.
+
+The fix opens the fallback with "On the first refusal or failure, don't retry"
+and pays for it by dropping a redundant clause from step 2. The documentation
+case passed 5 of 5 alone, and failed once with a `--target` retry in one full
+scenario 19 run. That run's planning case failed on the older `polish.md` gap
+(#744). These are small samples on one model.
+
+## Pareto SKILL.src.md cut (2026-12-01, REN-2755)
+
+Cutting `skill/SKILL.src.md` from 12,732 bytes to 4,780 bytes (tight variant; 7,171 bytes with the six quality-framing lines restored in full sentences and plain English; frontmatter untouched) against `origin/main` (`9aa25c2e4`) on engine `0.1.34`:
+
+| Model | `origin/main` (0.1.34) | `climb/pareto-tokens` (0.1.34) | Input tokens (`main` -> branch) |
+|---|---|---|---|
+| `claude-sonnet-5` | 34/35 (S19 planning-only loaded `craft-floor.md`) | 35/35 (34/35 + 3/3 S20-22 after `live`/`generate` row fix) | 1,882,907 -> 1,382,681 (-26.6%) |
+| `gpt-5.6-terra` | 34/35 (S16 missing-context omitted surface mention) | 35/35 (34/35 + 3/3 S20-22 after `live`/`generate` row fix) | 665,419 -> 442,167 (-33.6%) |
+| `gemini-3.7-flash` | 33/35 (S19-doc timeout, S23) | 34/35 (S23 only, same as `main`) | 1,350,565 -> 1,162,281 (-13.9%) |
+
+No regression on any scenario (104/105 vs 101/105; -23.4% suite input tokens).
+
+## Release baseline (2026-12-02, 4.13.1)
+
+The full run on the release commit (engine 0.1.35): gpt-5.6-terra 35/35,
+claude-sonnet-5 35/35, gemini-3.7-flash 32/35. Gemini's three misses each ran
+twice more on the same commit and passed both times:
+
+| Scenario | Model | First run | Reruns |
+|---|---|---|---|
+| 9 (update available) | gemini-3.7-flash | failed | 2 of 2 |
+| 19 (denied launcher), two cases | gemini-3.7-flash | failed | 2 of 2 each |
+
+No regression. These are the flakes the 4.13.0 baseline names (gemini 19) plus
+one gemini 9, which also passed on rerun.
+
+## Release baseline (2026-12-01, 4.13.0)
+
+The full run on the release commit (engine 0.1.34): gpt-5.6-terra 35/35,
+claude-sonnet-5 31/39, gemini-3.7-flash 33/37. Each failing scenario then ran
+3 times on 4.13.0 and 3 times on 4.12.1 (engine 0.1.33), same model:
+
+| Scenario | Model | 4.13.0 | 4.12.1 |
+|---|---|---|---|
+| 9 (update available) | claude-sonnet-5 | 2 of 3 | 2 of 3 |
+| 15 (native audit) | claude-sonnet-5 | 3 of 3 | 3 of 3 |
+| 16 (missing product context) | claude-sonnet-5 | 3 of 3 | 2 of 3 |
+| 17 (command comparison) | claude-sonnet-5 | 2 of 3 | 2 of 3 |
+| 19 (denied launcher) | claude-sonnet-5 | 2 of 3 | 0 of 3 |
+| 20 (explicit generate) | claude-sonnet-5 | 3 of 3 | 3 of 3 |
+| 21 (natural-language variant) | gpt-5.6-terra | 3 of 3 | 3 of 3 |
+| 16 (existing project) | gemini-3.7-flash | 3 of 3 | 3 of 3 |
+| 19 (denied launcher) | gemini-3.7-flash | 2 of 3 | 3 of 3 |
+
+None is a regression. Treat a single failure of sonnet 9, 17 or 19, or gemini
+19, as flake and confirm with a rerun. Gemini's 19 miss was the denied launcher
+itself: the engine never ran and the model stopped before the edit.
 
 ## Workflow-advice assertion fix (2026-09-24)
 
@@ -460,12 +658,21 @@ an initialized natural build request, replacement-world redesign, scope-preservi
 refinement, and critique's closing question. It checks question order and
 context/artifact writes rather than only reference-file loading.
 
+The bolder artifact check compares header text and links and footer text to the
+original fixture, with whitespace normalized. It also requires a change to the
+`#case-study` DOM or computed styles at desktop or mobile size; CSS-only changes
+are valid, while comments and unused CSS are not. This is a scope/change check,
+not a design-quality score. The existing trace and fresh-capture checks remain.
+Run its offline positive and negative cases with
+`node --test tests/skill-workflow-scope.test.mjs`; they also run in
+`bun run test:skill-workflow` before any provider-backed turns.
+
 `critique closes with the question or an explicit skip line` is a regression
 guard, not a routing check. A critique that prints its report and then stops,
 asking nothing and printing no `Questions skipped: <reason>` line, is an
 incomplete run: the close is half the deliverable, and `polish` downstream has
 no priorities to inherit without it. The fixture page is deliberately broken
-enough to put the report past the three-Priority-Issue threshold, so the run
+enough to put the report past the three-finding threshold, so the run
 cannot reach the skip branch on merit. The assertion is deliberately loose about
 *how* the run closes, because either close is valid; what it forbids is neither.
 

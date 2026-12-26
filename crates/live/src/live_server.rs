@@ -13,6 +13,7 @@ use crate::live_http::{
     read_request_deadline, send_response, set_header_timeout, watch_close, Request, Response,
     StreamResponse, Ticket, Turnstile, READ_REQUEST_DEADLINE,
 };
+use crate::manifests::RootsManifest;
 use crate::manual_edits::apply as manual_apply;
 use crate::manual_edits::buffer as manual_buffer;
 use crate::paths::{
@@ -81,6 +82,17 @@ Endpoints:
   /status              Durable recovery status (token-protected)
   /health              Health check";
 
+/// The detached child's argv. `--target` was consumed by `enter_live_root`;
+/// forward the resolved root so the child re-enters it instead of
+/// re-resolving from its new cwd (#1086).
+fn background_child_args(argv: &[String], roots: Option<&RootsManifest>) -> Vec<String> {
+    argv.iter()
+        .filter(|a| *a != "--background")
+        .cloned()
+        .chain(roots.map(|r| format!("--target={}", r.app_root)))
+        .collect()
+}
+
 pub fn run(args: &[String], io: &mut Io) -> i32 {
     let mut argv: Vec<String> = args.to_vec();
     let roots = match enter_live_root(&mut argv, io) {
@@ -100,11 +112,7 @@ pub fn run(args: &[String], io: &mut Io) -> i32 {
     }
 
     if argv.iter().any(|a| a == "--background") {
-        let child_args: Vec<String> = argv
-            .iter()
-            .filter(|a| *a != "--background")
-            .cloned()
-            .collect();
+        let child_args = background_child_args(&argv, roots.as_ref());
         return match crate::server::spawn_detached_with_args(&cwd, &env, &child_args) {
             Some(info) => {
                 println(io, &serde_json::to_string(&info).unwrap_or_default());
@@ -177,6 +185,7 @@ pub fn run(args: &[String], io: &mut Io) -> i32 {
             manual_edit_activity: None,
             next_manual_edit_seq: 1,
             pending_apply_deferreds: Vec::new(),
+            commits_in_progress: Vec::new(),
             last_poll_at: 0,
             timed_out_apply_ids: Vec::new(),
             next_poll_id: 1,
@@ -434,13 +443,10 @@ fn mkdtemp(prefix: &str) -> Option<String> {
 fn stop(argv: &[String], cwd: &str, io: &mut Io) -> i32 {
     let keep_inject = argv.iter().any(|a| a == "--keep-inject");
     let env = io.env.clone();
-    let stopped = match read_live_server_info(cwd, &env) {
-        Some((info, _)) => {
-            let port = info
-                .raw
-                .get("port")
-                .map(js_display)
-                .unwrap_or_else(|| "undefined".to_string());
+    let stopped = match read_live_server_info(cwd, &env)
+        .and_then(|(info, _)| info.port.map(|port| (info, port)))
+    {
+        Some((info, port)) => {
             let token = info
                 .raw
                 .get("token")
@@ -458,7 +464,11 @@ fn stop(argv: &[String], cwd: &str, io: &mut Io) -> i32 {
         Some(port) => println(io, &format!("Stopped live server on port {}.", port)),
         None => println(io, "No running live server found."),
     }
-    if !keep_inject {
+    // No live config means nothing was ever injected (inject reads its target
+    // files from that config), so there is no tag to remove and nothing to
+    // report (#951).
+    let injectable = std::path::Path::new(&crate::paths::resolve_live_config_path(cwd, &env)).exists();
+    if !keep_inject && injectable {
         // JS: execFileSync(node, [live-inject.mjs, '--remove'], { cwd })
         // with the child's stderr inherited.
         let (mut child_io, captured) = Io::captured("", std::path::PathBuf::from(cwd), env.clone());
@@ -837,12 +847,52 @@ fn handle_connection(shared: Shared, mut stream: TcpStream, mut ticket: Ticket) 
             response.insert("present".into(), json!(true));
             response.insert("hasMd".into(), json!(md_stat.is_some()));
             response.insert("hasSidecar".into(), json!(json_stat.is_some()));
-            response.insert(
-                "mdNewerThanJson".into(),
-                json!(matches!((md_stat, json_stat), (Some(m), Some(j)) if m > j + 1000.0)),
-            );
-            if md_stat.is_some() {
-                let md = md_path.as_deref().and_then(safe_read).unwrap_or_default();
+            // Read DESIGN.md and sidecar once so parsing and freshness checks
+            // inspect the exact same snapshot.
+            let md_bytes = if md_stat.is_some() {
+                md_path.as_deref().and_then(|p| std::fs::read(p).ok())
+            } else {
+                None
+            };
+            let sidecar_parsed = if json_stat.is_some() {
+                let raw = safe_read(&json_path).unwrap_or_default();
+                match serde_json::from_str::<Value>(&raw) {
+                    Ok(v) => Some(Ok(v)),
+                    Err(_) => {
+                        let msg = json_parse_error(&raw)
+                            .unwrap_or_else(|| "Unexpected token".to_string());
+                        Some(Err(format!(
+                            "Failed to parse .impeccable/design.json: {}",
+                            msg
+                        )))
+                    }
+                }
+            } else {
+                None
+            };
+            let sidecar_val = sidecar_parsed.as_ref().and_then(|r| r.as_ref().ok());
+            let sidecar_status = if json_stat.is_none() {
+                "missing"
+            } else {
+                match md_bytes.as_deref().and_then(|bytes| {
+                    impeccable_context::design_sidecar::matches_source(
+                        sidecar_val.and_then(|v| v.get("designMdFingerprint")),
+                        bytes,
+                    )
+                }) {
+                    Some(true) => "current",
+                    Some(false) => "stale",
+                    None if matches!((md_stat, json_stat), (Some(m), Some(j)) if m > j + 1000.0) => {
+                        "stale"
+                    }
+                    None => "current",
+                }
+            };
+            response.insert("sidecarStatus".into(), json!(sidecar_status));
+            // Retain compatibility key alongside sidecarStatus.
+            response.insert("mdNewerThanJson".into(), json!(sidecar_status == "stale"));
+            if let Some(bytes) = md_bytes.as_deref() {
+                let md = String::from_utf8_lossy(bytes);
                 match crate::design_md::parse_design_md(&md) {
                     Ok(v) => {
                         response.insert("parsed".into(), v);
@@ -851,20 +901,23 @@ fn handle_connection(shared: Shared, mut stream: TcpStream, mut ticket: Ticket) 
                         response.insert("parseError".into(), json!(e));
                     }
                 }
+            } else if md_stat.is_some() {
+                match crate::design_md::parse_design_md("") {
+                    Ok(v) => {
+                        response.insert("parsed".into(), v);
+                    }
+                    Err(e) => {
+                        response.insert("parseError".into(), json!(e));
+                    }
+                }
             }
-            if json_stat.is_some() {
-                let raw = safe_read(&json_path).unwrap_or_default();
-                match serde_json::from_str::<Value>(&raw) {
+            if let Some(parsed) = sidecar_parsed {
+                match parsed {
                     Ok(v) => {
                         response.insert("sidecar".into(), v);
                     }
-                    Err(_) => {
-                        let msg = json_parse_error(&raw)
-                            .unwrap_or_else(|| "Unexpected token".to_string());
-                        response.insert(
-                            "sidecarError".into(),
-                            json!(format!("Failed to parse .impeccable/design.json: {}", msg)),
-                        );
+                    Err(msg) => {
+                        response.insert("sidecarError".into(), json!(msg));
                     }
                 }
             }
@@ -1463,7 +1516,7 @@ fn session_file_metadata_from_poll_reply(file: Option<&Value>, cwd: &str) -> Map
     let Some(manifest) = crate::util::read_json(&full) else {
         return base;
     };
-    if manifest.get("previewMode").and_then(|v| v.as_str()) != Some("svelte-component") {
+    if !matches!(manifest.get("previewMode").and_then(|v| v.as_str()), Some("svelte-component" | "vue-component")) {
         return base;
     }
     let Some(sf) = manifest.get("sourceFile").filter(|v| truthy(Some(v))) else {
@@ -1826,7 +1879,7 @@ fn handle_poll_post(
     // 7. file metadata
     let reply_meta = session_file_metadata_from_poll_reply(msg.get("file"), &cwd);
     // 8. Svelte publish
-    if reply_meta.get("previewMode").and_then(|v| v.as_str()) == Some("svelte-component")
+    if matches!(reply_meta.get("previewMode").and_then(|v| v.as_str()), Some("svelte-component" | "vue-component"))
         && truthy(msg.get("id"))
         && (msg_type.as_deref() == Some("done") || !truthy(msg.get("type")))
     {
@@ -2189,6 +2242,59 @@ fn handle_manual_edit_route(
                 return;
             }
             let page_url = req.query_get("pageUrl").map(String::from);
+            let op_ref = req
+                .query_get("ref")
+                .map(String::from)
+                .filter(|r| !r.is_empty());
+            // `ref` scopes the discard to one staged op on the page (the
+            // browser's Undo for a removal). It never rolls a transaction
+            // back, so it refuses while an Apply owns the page's edits: a
+            // second tab could otherwise undo an op the agent is applying.
+            if let (Some(pu), Some(r)) = (page_url.as_deref(), op_ref.as_deref()) {
+                let mut st = lock(shared);
+                if manual_apply::apply_in_flight(&st, pu) {
+                    drop(st);
+                    respond(
+                        stream,
+                        cors,
+                        json_res(
+                            409,
+                            json!({ "error": "manual_edit_apply_in_flight", "pageUrl": pu, "ref": r }),
+                        ),
+                    );
+                    return;
+                }
+                let (entries, discarded) =
+                    match manual_buffer::remove_ops_by_ref(&cwd, &env, pu, r) {
+                        Ok(v) => v,
+                        Err(e) => {
+                            drop(st);
+                            respond(
+                                stream,
+                                cors,
+                                json_res(500, json!({ "error": "discard_failed", "message": e })),
+                            );
+                            return;
+                        }
+                    };
+                let (total, per_page) = manual_buffer::count_by_page(&cwd, &env);
+                let mut details = Map::new();
+                details.insert("pageUrl".into(), json!(pu));
+                details.insert("ref".into(), json!(r));
+                details.insert("discarded".into(), json!(discarded));
+                details.insert("totalCount".into(), json!(total));
+                st.record_manual_edit_activity("manual_edit_discarded", details);
+                drop(st);
+                respond(
+                    stream,
+                    cors,
+                    json_res(
+                        200,
+                        json!({ "discarded": discarded, "entries": entries, "canceledApplyEvents": [], "totalCount": total, "perPage": per_page }),
+                    ),
+                );
+                return;
+            }
             let mut st = lock(shared);
             let buffer = manual_buffer::read_buffer(&cwd, &env);
             let transaction_rollback = manual_apply::rollback_transaction(
@@ -2330,6 +2436,18 @@ fn handle_manual_edit_commit(
         );
         return;
     }
+    let chat_active = || lock(shared).chat_agent_likely_active();
+    if let Some(message) = crate::copy_edit_agent::apply_refusal(env, &chat_active) {
+        respond(
+            stream,
+            cors,
+            json_res(
+                409,
+                json!({ "error": "manual_edit_apply_unavailable", "message": message }),
+            ),
+        );
+        return;
+    }
     let mut st = lock(shared);
     let recovered = if repair_only {
         None
@@ -2385,6 +2503,9 @@ fn handle_manual_edit_commit(
         details.insert(k, v);
     }
     st.record_manual_edit_activity("manual_edit_commit_started", details);
+    // Listed before the lock drops, so a ref-scoped discard cannot slip in
+    // while the evidence build below reads the buffer outside the lock.
+    st.begin_commit(page_url.as_deref());
     drop(st);
     // The commit itself waits on an agent (JS: awaited); later requests must
     // not queue behind it.
@@ -2427,7 +2548,6 @@ fn handle_manual_edit_commit(
         .unwrap_or_else(|| "auto".to_string())
         .trim()
         .to_ascii_lowercase();
-    let chat_active = || lock(shared).chat_agent_likely_active();
     let use_chat = requested_mode == "chat" || (requested_mode == "auto" && chat_active());
     let timeout_ms = {
         let raw = env
@@ -2472,6 +2592,8 @@ fn handle_manual_edit_commit(
             },
         )
     } else {
+        // `mock` is for tests. `codex` and `claude` pass through only so the
+        // runner can say they were removed; nothing here starts an agent CLI.
         let provider = if ["codex", "claude", "mock"].contains(&requested_mode.as_str()) {
             Some(requested_mode.as_str())
         } else {
@@ -2517,6 +2639,7 @@ fn handle_manual_edit_commit(
                     .unwrap_or(Value::Null),
             );
             st.record_manual_edit_activity("manual_edit_commit_failed", details);
+            st.end_commit(page_url.as_deref());
             // finally: clear transaction (result undefined -> not kept)
             if let Some(t) = &transaction {
                 manual_apply::clear_manual_apply_transaction(
@@ -2559,6 +2682,9 @@ fn handle_manual_edit_commit(
         .map(|s| json!(s))
         .unwrap_or(Value::Null);
     let mut st = lock(shared);
+    // The queue, the deferreds, or the transaction on disk carry the
+    // in-flight signal from here on.
+    st.end_commit(page_url.as_deref());
     if result.get("needsManualDecision") == Some(&Value::Bool(true)) {
         let mut details = Map::new();
         details.insert("pageUrl".into(), page_url_val.clone());
@@ -2982,5 +3108,108 @@ mod content_type_tests {
         ] {
             assert!(releases_ticket_up_front(path, "GET"), "{path}");
         }
+    }
+}
+
+#[cfg(test)]
+mod background_tests {
+    use super::*;
+
+    // #1086: from a static subdir of a workspace the parent falls back to the
+    // repo root, where a child resolving on its own would pick the sibling
+    // app. The child must land on the parent's root.
+    #[test]
+    fn background_child_re_enters_the_parents_root() {
+        let ws = std::env::temp_dir().join(format!("impeccable-bg-roots-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&ws);
+        for (rel, body) in [
+            ("package.json", "{ \"name\": \"repro-root\", \"private\": true }\n"),
+            ("pnpm-workspace.yaml", "packages:\n  - \"apps/*\"\n"),
+            ("apps/web/package.json", "{ \"name\": \"web\", \"private\": true }\n"),
+            ("apps/web/index.html", "<!doctype html><title>web</title>\n"),
+            ("static-mock/index.html", "<!doctype html><title>mock</title>\n"),
+        ] {
+            let abs = ws.join(rel);
+            std::fs::create_dir_all(abs.parent().unwrap()).unwrap();
+            std::fs::write(abs, body).unwrap();
+        }
+        std::fs::create_dir_all(ws.join(".git")).unwrap();
+        let env: Env = [("HOME".to_string(), "/nonexistent-home".to_string())]
+            .into_iter()
+            .collect();
+
+        let (mut parent, _) = Io::captured("", ws.join("static-mock"), env.clone());
+        let mut argv = vec!["--background".to_string()];
+        let roots = enter_live_root(&mut argv, &mut parent).unwrap();
+
+        let (mut child, _) = Io::captured("", parent.cwd.clone(), env);
+        let mut child_argv = background_child_args(&argv, roots.as_ref());
+        enter_live_root(&mut child_argv, &mut child).unwrap();
+        let _ = std::fs::remove_dir_all(&ws);
+        assert_eq!(child.cwd, parent.cwd);
+    }
+}
+
+#[cfg(test)]
+mod server_record_tests {
+    use super::*;
+
+    // #1584: a committed server.json whose port is a string like
+    // `1@host:port/x?` turned `http://localhost:{port}` into a request to that
+    // host, carrying the token. Only a numeric port is dialed, and only here.
+    #[test]
+    fn stop_and_poll_never_dial_a_host_named_in_the_record() {
+        // A listener that answers anything, counting the requests it gets. The
+        // guard stops and joins it when the test ends, failed assertions too.
+        struct Stop(std::sync::Arc<std::sync::atomic::AtomicBool>, Option<std::thread::JoinHandle<()>>);
+        impl Drop for Stop {
+            fn drop(&mut self) {
+                self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+                let _ = self.1.take().map(|h| h.join());
+            }
+        }
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (seen, stop_flag) = (hits.clone(), done.clone());
+        let _listener = Stop(done, Some(std::thread::spawn(move || {
+            while !stop_flag.load(std::sync::atomic::Ordering::SeqCst) {
+                let Ok((mut conn, _)) = listener.accept() else {
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                    continue;
+                };
+                seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let _ = conn.set_nonblocking(false);
+                let _ = std::io::Read::read(&mut conn, &mut [0u8; 4096]);
+                let _ = std::io::Write::write_all(&mut conn, b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}");
+            }
+        })));
+        let root = std::env::temp_dir().join(format!("impeccable-server-record-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join(".impeccable/live")).unwrap();
+        std::fs::create_dir_all(root.join(".git")).unwrap();
+        let env: Env = [("HOME".to_string(), "/nonexistent-home".to_string())].into_iter().collect();
+        let record = serde_json::json!({ "port": format!("1@{addr}/x?"), "token": "t" }).to_string();
+        let server_json = root.join(".impeccable/live/server.json");
+
+        std::fs::write(&server_json, &record).unwrap();
+        let (mut io, captured) = Io::captured("", root.clone(), env.clone());
+        stop(&["--keep-inject".to_string()], &root.to_string_lossy(), &mut io);
+        drop(io);
+        assert!(String::from_utf8_lossy(&captured.stdout.borrow()).contains("No running live server found."));
+
+        std::fs::write(&server_json, &record).unwrap();
+        let (mut io, _) = Io::captured("", root.clone(), env.clone());
+        crate::live_poll::run(&["--timeout=1".to_string()], &mut io, &mut |_, _| None);
+        assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 0, "a verb dialed the host named in server.json");
+
+        // Control: the same record with the listener's own port is dialed.
+        std::fs::write(&server_json, serde_json::json!({ "port": addr.port(), "token": "t" }).to_string()).unwrap();
+        let (mut io, _) = Io::captured("", root.clone(), env);
+        stop(&["--keep-inject".to_string()], &root.to_string_lossy(), &mut io);
+        let _ = std::fs::remove_dir_all(&root);
+        assert!(hits.load(std::sync::atomic::Ordering::SeqCst) >= 1);
     }
 }

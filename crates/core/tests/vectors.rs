@@ -10,6 +10,50 @@ use std::path::{Path, PathBuf};
 
 const MODULES: &[&str] = &["shared.color", "shared.inline-ignores", "rules.checks"];
 
+/// Rules the registry has retired since the snapshot was recorded. The
+/// snapshot is read-only (`tests/oracle/vectors/README.md`), so a retired
+/// rule's recorded hits stay in it as history and the replay drops them from
+/// both sides of the comparison instead. Every other hit on the same line
+/// still has to match, so a retirement cannot quietly cover a regression in a
+/// neighbouring rule.
+///
+/// `image-hover-transform` was retired after the corpus review: hover zoom on
+/// a card image is a long-standing convention, not a generated-UI tell. Both
+/// sides are filtered because the vectors cover rule-agnostic passes too:
+/// `applyInlineIgnores` is handed findings as data and hands back whatever it
+/// was given, retired id or not, which is the behavior a config naming a
+/// retired rule depends on.
+///
+/// `layout-transition` was retired on 2026-10-07 (decision
+/// r8-t5-layout-transition-retire): advisory since the first review, and on
+/// two judged cohorts since then not one of its findings was harmful. Its
+/// hits sit in the `checkMotion`, `checkHtmlPatterns` and regex-matcher
+/// vectors beside `bounce-easing` hits, which still have to match.
+const RETIRED_RULE_IDS: &[&str] = &["image-hover-transform", "layout-transition"];
+
+/// Drops top-level findings carrying a retired rule id. Vectors name the rule
+/// `id` (pattern findings) or `antipattern` (findings); a result that is not a
+/// list of findings is returned untouched.
+fn without_retired(v: &Value) -> Value {
+    let Value::Array(items) = v else {
+        return v.clone();
+    };
+    Value::Array(
+        items
+            .iter()
+            .filter(|item| {
+                !item
+                    .get("id")
+                    .or_else(|| item.get("antipattern"))
+                    .and_then(|id| id.as_str())
+                    .map(|id| RETIRED_RULE_IDS.contains(&id))
+                    .unwrap_or(false)
+            })
+            .cloned()
+            .collect(),
+    )
+}
+
 /// The repo root. `IMPECCABLE_PUBLIC_REPO` overrides it for an out-of-tree
 /// checkout.
 fn repo_root() -> PathBuf {
@@ -79,10 +123,30 @@ fn canon(v: &Value) -> Canon {
     }
 }
 
+/// How many units in the last place a number may differ by on Windows.
+/// `f64::powf` calls the platform's math library, and the Universal CRT on
+/// Windows Server 2022 rounds a few `pow` results one to three ULP away from
+/// V8's (the recorded `relativeLuminance` and `contrastRatio` vectors), where
+/// Server 2025 matches. Linux and macOS match V8 exactly and stay an exact
+/// gate.
+const WINDOWS_ULP_TOLERANCE: u64 = 4;
+
+fn ulps_apart(x: f64, y: f64) -> u64 {
+    if x.is_sign_negative() != y.is_sign_negative() {
+        return u64::MAX;
+    }
+    x.to_bits().abs_diff(y.to_bits())
+}
+
 fn same(a: &Canon, b: &Canon) -> bool {
     match (a, b) {
         (Canon::Num(x), Canon::Num(y)) => {
-            (x.is_nan() && y.is_nan()) || (x == y && x.is_sign_negative() == y.is_sign_negative())
+            (x.is_nan() && y.is_nan())
+                || (x == y && x.is_sign_negative() == y.is_sign_negative())
+                || (cfg!(windows)
+                    && x.is_finite()
+                    && y.is_finite()
+                    && ulps_apart(*x, *y) <= WINDOWS_ULP_TOLERANCE)
         }
         (Canon::Arr(x), Canon::Arr(y)) => {
             x.len() == y.len() && x.iter().zip(y).all(|(p, q)| same(p, q))
@@ -148,7 +212,7 @@ fn replay_recorded_vectors() {
                     .and_then(|a| a.as_array())
                     .cloned()
                     .unwrap_or_default();
-                let expected = rec.get("result").cloned().unwrap_or(Value::Null);
+                let expected = without_retired(&rec.get("result").cloned().unwrap_or(Value::Null));
                 match call(module, &fn_name, &args) {
                     None => {
                         fail += 1;
@@ -161,6 +225,7 @@ fn replay_recorded_vectors() {
                         }
                     }
                     Some(actual) => {
+                        let actual = without_retired(&actual);
                         if same(&canon(&actual), &canon(&expected)) {
                             pass += 1;
                         } else {
