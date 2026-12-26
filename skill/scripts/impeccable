@@ -607,6 +607,16 @@ fetch_url() {
     curl_msg=${effective_url#* }
     effective_url=${effective_url%% *}
     fetch_error="curl exit $fetch_result${curl_msg:+: $curl_msg}"
+    # curl's exit code alone cannot pass a download. Given --retry, some builds
+    # (8.14.1 on macOS 27) exit 0 for a failure they do not retry: a 404, a
+    # refused connection, a dropped one. Only a 2xx final status is a download.
+    if [ "$fetch_result" -eq 0 ]; then
+      case "$http_status" in
+        2[0-9][0-9]) ;;
+        000|"") fetch_result=1; fetch_error="curl exit 0: no HTTP response" ;;
+        *) fetch_result=1; fetch_error="curl exit 0: HTTP $http_status" ;;
+      esac
+    fi
     # Only the authority is needed, never the signed storage URL's query.
     download_host=${effective_url#*://}
     download_host=${download_host%%/*}

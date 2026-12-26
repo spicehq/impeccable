@@ -10,6 +10,8 @@ import { test } from 'node:test';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const WINDOWS = process.platform === 'win32';
+// Scenario suffix: curl reports success for a download that failed.
+const CURL_EXIT_0 = '-curl-exit-0';
 const COMSPEC = process.env.ComSpec || process.env.COMSPEC || 'C:\\Windows\\System32\\cmd.exe';
 // Use the host's command interpreter as a harmless Windows executable. No
 // downloaded release binary is executed, and all network traffic is loopback.
@@ -136,6 +138,12 @@ async function exercise(t, scenario, planted = []) {
   if (!WINDOWS && scenario === 'github-outage') {
     fs.writeFileSync(path.join(tools, 'curl'), "#!/bin/sh\nprintf '%s' '504 https://release-assets.githubusercontent.com/asset'\nexit 22\n", { mode: 0o755 });
   }
+  if (!WINDOWS && scenario.endsWith(CURL_EXIT_0)) {
+    // Given --retry, some curl builds (8.14.1 on macOS 27) exit 0 for a
+    // failure they do not retry. This wrapper makes any curl do the same, so
+    // the launcher's status check is pinned wherever the suite runs.
+    fs.writeFileSync(path.join(tools, 'curl'), '#!/bin/sh\nPATH=/usr/bin:/bin\ncurl "$@"\nexit 0\n', { mode: 0o755 });
+  }
   if (!WINDOWS && scenario === 'cache-write-failure') {
     // The POSIX staging name contains the launcher's PID, so intercept the
     // preceding mkdir to place a directory at precisely that file path.
@@ -207,7 +215,7 @@ async function exercise(t, scenario, planted = []) {
   }
   const server = http.createServer((req, res) => {
     requests.push(req.url);
-    if (scenario === 'transport-failure') {
+    if (scenario.startsWith('transport-failure')) {
       req.socket.destroy();
       return;
     }
@@ -221,7 +229,7 @@ async function exercise(t, scenario, planted = []) {
     if (scenario === 'outage-redirect') {
       res.writeHead(302, { location: `${redirectBase}/engine` }); res.end(); return;
     }
-    if (scenario === 'download-failure') res.writeHead(404);
+    if (scenario.startsWith('download-failure')) res.writeHead(404);
     res.end(scenario === 'empty-download' ? '' : PAYLOAD);
   });
   await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
@@ -272,7 +280,11 @@ async function exercise(t, scenario, planted = []) {
   return { ...result, survivors, files: fs.existsSync(cacheDir) ? fs.readdirSync(cacheDir).sort() : [], requests, cacheDir, root };
 }
 
-for (const scenario of ['cache-directory-failure', 'cache-write-failure', 'download-failure', 'transport-failure']) {
+// The curl-exit-0 pair is for the POSIX launcher: cmd runs curl.exe by name
+// and takes no wrapper.
+const DOWNLOAD_FAILURES = ['download-failure', 'transport-failure',
+  ...(WINDOWS ? [] : [`download-failure${CURL_EXIT_0}`, `transport-failure${CURL_EXIT_0}`])];
+for (const scenario of ['cache-directory-failure', 'cache-write-failure', ...DOWNLOAD_FAILURES]) {
   test(`launcher explains ${scenario} and how to retry setup`, async t => {
     const result = await exercise(t, scenario);
     assert.equal(result.status, 127, JSON.stringify(result));
@@ -282,11 +294,16 @@ for (const scenario of ['cache-directory-failure', 'cache-write-failure', 'downl
     assert.match(result.stderr, /engine-probe/);
     assert.match(result.stderr, /IMPECCABLE_HOME/);
     assert.match(result.stderr, /IMPECCABLE_BIN/);
-    if (['download-failure', 'transport-failure'].includes(scenario)) {
+    if (DOWNLOAD_FAILURES.includes(scenario)) {
       assert.match(result.stderr, /could not download/);
       assert.match(result.stderr, /network/);
       // curl older than 7.75 has no %{errormsg}, so only the exit code is certain.
       assert.match(result.stderr, /\(curl exit \d+(: [^)]+)?\);/);
+      if (scenario.endsWith(CURL_EXIT_0)) {
+        // Exit 0 with no 2xx status is still a failed download, and the
+        // message says what curl did report.
+        assert.match(result.stderr, scenario.startsWith('download-failure') ? /\(curl exit 0: HTTP 404\);/ : /\(curl exit 0: no HTTP response\);/);
+      }
       assert.deepEqual(result.files, [], 'failed downloads leave no staging files');
       assert.equal(result.requests.length, 1, 'no verification without a download');
     } else {

@@ -2612,6 +2612,13 @@ Exit status remains 127. The npm shim still follows that line with its existing
 for these outages. Other failures retain the existing download and setup
 diagnostics; the POSIX wget fallback retains those diagnostics for every failure.
 
+The POSIX launcher does not take curl's exit status alone as a download. Given
+`--retry`, some curl builds (8.14.1 on macOS 27) exit 0 for a failure they do
+not retry: a 404, a refused connection, a dropped one. A curl exit of 0 whose
+final status is not 2xx is a failed download and gets the same diagnostics, with
+`(curl exit 0: HTTP ${status})`, or `(curl exit 0: no HTTP response)` when no
+response arrived.
+
 ## Setup status
 
 - `impeccable status [--json]` reads the account service's one setup read,
