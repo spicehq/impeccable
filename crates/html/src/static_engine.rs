@@ -26,33 +26,33 @@ use impeccable_detect::design_system::{
 use impeccable_detect::detect_text::run_text_content_analyzers;
 use impeccable_detect::engines::{EngineError, HtmlEngine, ScanOptions};
 use impeccable_detect::profiler::{DetectorProfile, ProfileEvent as DetectProfileEvent};
+use impeccable_detect::wiring::WiringInventory;
 use once_cell::sync::Lazy;
 use regex::Regex;
 
 use crate::background::sv;
 use crate::dom::{StaticDocument, StaticElement};
-use crate::engine::{detect_html, DesignSystemHook, DetectHtmlOptions};
+use crate::engine::{detect_html, detect_html_source, DesignSystemHook, DetectHtmlOptions};
 use crate::profile::{ProfileEvent, ProfileSink};
 use crate::quality::pf0;
 
 /// The static HTML engine as `impeccable detect` sees it.
 ///
 /// `static_rule_pack` is the rule pack's static-document hook, set by
-/// whichever binary builds `Engines`; the `impeccable` binary leaves it
-/// `None`. The pack's engine-wide hooks travel on `ScanOptions` instead,
+/// whichever host builds `Engines` from its installed pack. The pack's engine-wide hooks travel on `ScanOptions` instead,
 /// because `detect` owns those options and cannot name this crate's trait.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct StaticHtmlEngine {
     pub static_rule_pack: Option<&'static dyn crate::engine::StaticRulePack>,
 }
 
-impl HtmlEngine for StaticHtmlEngine {
-    fn detect_html(
+impl StaticHtmlEngine {
+    fn with_html_options<T>(
         &self,
-        path: &str,
         options: &ScanOptions,
         stderr: &mut dyn std::io::Write,
-    ) -> Result<Vec<Finding>, EngineError> {
+        run: impl FnOnce(&DetectHtmlOptions<'_>) -> T,
+    ) -> T {
         // The JS DEGRADED notice fires only when its parser modules fail to
         // import; the port links them in. The stderr sink carries the
         // unreadable-linked-stylesheet notices (issue #652).
@@ -78,23 +78,57 @@ impl HtmlEngine for StaticHtmlEngine {
             text_content_analyzers: Some(&analyzers),
             profile: profile_sink.as_ref().map(|s| s as &dyn ProfileSink),
             warn: Some(&warn),
+            ignored_linked_stylesheet: options.ignored_linked_stylesheet.as_deref(),
             static_rule_pack: self.static_rule_pack,
             rule_pack: options.rule_pack,
+            image_samples: options.image_samples,
+            sample_cache_dir: None,
         };
-        detect_html(Path::new(path), &html_options).map_err(|e| {
-            EngineError::new(match e {
-                // JS `fs.readFileSync` rejection surfaced by `detectCli`'s catch.
-                crate::engine::HtmlEngineError::Read { path, source } => match source.kind() {
-                    std::io::ErrorKind::NotFound => {
-                        format!("ENOENT: no such file or directory, open '{path}'")
-                    }
-                    std::io::ErrorKind::PermissionDenied => {
-                        format!("EACCES: permission denied, open '{path}'")
-                    }
-                    _ => format!("{source}, open '{path}'"),
-                },
+        run(&html_options)
+    }
+}
+
+impl HtmlEngine for StaticHtmlEngine {
+    fn detect_html(
+        &self,
+        path: &str,
+        options: &ScanOptions,
+        stderr: &mut dyn std::io::Write,
+    ) -> Result<Vec<Finding>, EngineError> {
+        self.with_html_options(options, stderr, |html_options| {
+            detect_html(Path::new(path), html_options).map_err(|e| {
+                EngineError::new(match e {
+                    // JS `fs.readFileSync` rejection surfaced by `detectCli`'s catch.
+                    crate::engine::HtmlEngineError::Read { path, source } => read_error(&path, &source),
+                })
             })
         })
+    }
+
+    fn detect_html_source(
+        &self,
+        html: &str,
+        path: &str,
+        options: &ScanOptions,
+        stderr: &mut dyn std::io::Write,
+    ) -> Result<Vec<Finding>, EngineError> {
+        Ok(self.with_html_options(options, stderr, |html_options| {
+            detect_html_source(html, Path::new(path), html_options)
+        }))
+    }
+
+    fn wiring_inventory(&self, path: &str) -> Result<WiringInventory, EngineError> {
+        let source = std::fs::read(path).map_err(|e| EngineError::new(read_error(path, &e)))?;
+        Ok(crate::wiring::wiring_inventory_source(&String::from_utf8_lossy(&source)))
+    }
+}
+
+/// A page read failure in Node's errno wording.
+fn read_error(path: &str, source: &std::io::Error) -> String {
+    match source.kind() {
+        std::io::ErrorKind::NotFound => format!("ENOENT: no such file or directory, open '{path}'"),
+        std::io::ErrorKind::PermissionDenied => format!("EACCES: permission denied, open '{path}'"),
+        _ => format!("{source}, open '{path}'"),
     }
 }
 
@@ -148,6 +182,10 @@ impl DesignSystemHook for DetectDesignSystemHook<'_> {
 
     fn merge(&self, static_findings: Vec<Finding>, source_findings: Vec<Finding>) -> Vec<Finding> {
         merge_design_system_findings(vec![static_findings, source_findings])
+    }
+
+    fn drop_switched_off(&self, findings: &mut Vec<Finding>) {
+        impeccable_detect::design_system::drop_declared_purple_findings(findings, Some(self.design_system));
     }
 }
 

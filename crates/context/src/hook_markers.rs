@@ -5,7 +5,8 @@
 //!   `hook-before-edit` / `hook-probe` / `hook-after-edit` / `hook-stop`
 //!   siblings), and
 //! * the binary era, `"<...>/skills/impeccable/scripts/impeccable" hook`
-//!   (`impeccable.cmd` on Windows, `hook-before-edit` for Cursor).
+//!   (`impeccable.cmd` on Windows; Cursor manifests written before the
+//!   post-edit hook ran `hook-before-edit` on `preToolUse`).
 //!
 //! `impeccable hooks on` repairs the old form to the new one, so pruning and
 //! merging must recognize both; `doctor` and `context`'s automatic-hook scan
@@ -73,6 +74,54 @@ pub fn is_launcher_hook_command(command: &str) -> bool {
     LAUNCHER_HOOK_MARKER.is_match(&normalize_hook_separators(command))
 }
 
+/// The Windows hook string for a harness that runs it in the session shell
+/// (Codex `commandWindows`, Antigravity `command`; #848, #859): the `.cmd` shim of
+/// `launcher` behind an `if exist` guard. Built here, beside the recognizers,
+/// so install and `hooks on` write one string (`transformers/hooks.js`
+/// `windowsLauncherCommand` is the build's twin). That shell is PowerShell by
+/// default, where a bare `if exist (...)` or POSIX guard is a parse error;
+/// `cmd /c` is an ordinary command there, in cmd.exe, and in Git Bash with
+/// MSYS path conversion off, and hands the guard to
+/// cmd.exe. A missing shim exits 0. A failing one exits non-zero, though
+/// PowerShell's `-Command` reports any native failure as 1. Backslash
+/// separators because PowerShell drops the quotes around a space-free argument
+/// and cmd.exe reads a bare `/` as a switch.
+pub fn windows_launcher_hook_command(launcher: &str, verb: &str) -> String {
+    let shim = format!("\"{}.cmd\"", launcher.replace('/', "\\"));
+    format!("cmd /c if exist {shim} {shim} {verb}")
+}
+
+/// The POSIX twin of `guardedLauncher` in `transformers/hooks.js` (#399), for
+/// an already-quoted launcher: `[ ! -f X ] || X verb`, not `|| true`, so a
+/// missing launcher exits 0 and a present one's exit code reaches the harness.
+pub fn guarded_launcher_hook_command(quoted: &str, verb: &str) -> String {
+    format!("[ ! -f {quoted} ] || {quoted} {verb}")
+}
+
+/// The guarded launcher hook string for Claude Code on Windows, which runs
+/// hooks through Git Bash: double quotes, `/` separators (#1462). A UNC
+/// `\\server\share` becomes `//server/share`, which Git Bash accepts. Built
+/// here so install and `hooks on` write one string.
+pub fn git_bash_launcher_hook_command(launcher: &str, verb: &str) -> String {
+    let q = serde_json::to_string(&launcher.replace('\\', "/")).unwrap_or_default();
+    guarded_launcher_hook_command(&q, verb)
+}
+
+/// The guarded launcher hook string for Gemini CLI on Windows, which runs
+/// hooks through PowerShell with no per-OS field, so the `.cmd` shim goes
+/// behind a `Test-Path` guard. PowerShell reads `$env:GEMINI_PROJECT_DIR`,
+/// which Gemini's textual substitution leaves alone. Built here so install
+/// and `hooks on` write one string.
+pub fn gemini_windows_launcher_hook_command(launcher: &str, verb: &str) -> String {
+    let cmd = format!("{launcher}.cmd");
+    let q = if launcher.starts_with("$GEMINI_PROJECT_DIR") {
+        format!("\"{}\"", cmd.replacen("$GEMINI_PROJECT_DIR", "$env:GEMINI_PROJECT_DIR", 1))
+    } else {
+        format!("'{}'", cmd.replace('\'', "''"))
+    };
+    format!("if (Test-Path -LiteralPath {q}) {{ & {q} {verb} }}")
+}
+
 /// The launcher-era markers `context` and `doctor` treat as the design hook
 /// proper (the per-edit hook and Cursor's before-edit gate). Legacy siblings
 /// like `hook-probe` are admin-only and do not count as an installed hook.
@@ -130,6 +179,246 @@ pub fn hook_program_token(command: &str) -> Option<String> {
     BARE.captures(&command).map(|m| m[1].to_string())
 }
 
+/// Cursor's design hook runs after the edit lands, like every other harness:
+/// `postToolUse` filtered to Cursor's file-write tool. Cursor tests `matcher`
+/// as an unanchored regex against `tool_name`, and every agent file edit
+/// (whole-file write or search-replace) reports `tool_name: "Write"` with
+/// `tool_input: { file_path, content }`; the anchors keep `WriteShellStdin`
+/// out. `postToolUse` is the event whose response feeds `additional_context`
+/// back to the agent; `afterFileEdit` has no response the agent sees.
+pub const CURSOR_HOOK_EVENT: &str = "postToolUse";
+pub const CURSOR_HOOK_MATCHER: &str = "^Write$";
+/// The event the retired before-edit gate (`hook-before-edit`) ran on.
+pub const CURSOR_RETIRED_HOOK_EVENT: &str = "preToolUse";
+
+/// The Impeccable part of a Cursor `.cursor/hooks.json`, for a given hook
+/// command. `hooks on` and install/update both build the manifest here so
+/// the two writers cannot drift (`transformers/hooks.js`
+/// `buildCursorHooksManifest` is the build's twin).
+pub fn cursor_hook_manifest(command: &str, timeout_seconds: i64) -> serde_json::Value {
+    let mut hooks = serde_json::Map::new();
+    hooks.insert(
+        CURSOR_HOOK_EVENT.to_string(),
+        serde_json::json!([{
+            "command": command,
+            "matcher": CURSOR_HOOK_MATCHER,
+            "timeout": timeout_seconds,
+        }]),
+    );
+    serde_json::json!({ "version": 1, "hooks": hooks })
+}
+
+/// True when a Cursor manifest still runs an Impeccable hook on
+/// `preToolUse`: the before-edit write gate, retired in favor of the
+/// post-edit hook. The gate verb keeps working, so this is a migration, not
+/// a broken hook.
+pub fn cursor_manifest_has_retired_gate(manifest: &serde_json::Value) -> bool {
+    manifest
+        .get("hooks")
+        .and_then(|h| h.get(CURSOR_RETIRED_HOOK_EVENT))
+        .is_some_and(value_has_impeccable_hook_marker)
+}
+
+/// True when any string under `v` is an Impeccable hook command of either
+/// era and any verb.
+pub fn value_has_impeccable_hook_marker(v: &serde_json::Value) -> bool {
+    match v {
+        serde_json::Value::String(s) => is_impeccable_hook_command(s),
+        serde_json::Value::Array(a) => a.iter().any(value_has_impeccable_hook_marker),
+        serde_json::Value::Object(o) => o.values().any(value_has_impeccable_hook_marker),
+        _ => false,
+    }
+}
+
+/// The events an Antigravity named hook may carry. Antigravity's
+/// `hooks.json` has no top-level `hooks` key: each top-level key names a hook,
+/// and that hook holds event arrays (`PreToolUse` / `PostToolUse` grouped by
+/// `matcher`, the rest flat handler lists) beside an optional `enabled`.
+pub const NAMED_HOOK_EVENTS: &[&str] =
+    &["PreToolUse", "PostToolUse", "Stop", "SessionStart", "PreInvocation", "PostInvocation"];
+
+/// True when `v` is an Antigravity named hook: an object with at least one
+/// known event key holding an array. The shape gate keeps every other
+/// top-level settings block (Claude `permissions`, `env`, ...) out of reach.
+pub fn is_named_hook(v: &serde_json::Value) -> bool {
+    v.as_object().is_some_and(|o| NAMED_HOOK_EVENTS.iter().any(|e| o.get(*e).is_some_and(serde_json::Value::is_array)))
+}
+
+/// True when a manifest without a `hooks` key holds Antigravity named hooks.
+pub fn is_named_hook_manifest(root: &serde_json::Value) -> bool {
+    root.as_object().is_some_and(|o| !o.contains_key("hooks") && o.values().any(is_named_hook))
+}
+
+fn named_hook_subtree(root: &serde_json::Value, active_only: bool) -> Option<serde_json::Value> {
+    let o = root.as_object()?;
+    if let Some(h) = o.get("hooks") {
+        return Some(h.clone());
+    }
+    let named: serde_json::Map<String, serde_json::Value> = o
+        .iter()
+        .filter(|(_, v)| is_named_hook(v))
+        .filter(|(_, v)| !active_only || v.get("enabled") != Some(&serde_json::Value::Bool(false)))
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect();
+    (!named.is_empty()).then_some(serde_json::Value::Object(named))
+}
+
+/// The hook-bearing part of a manifest, the one place readers find it: the
+/// `hooks` value when the root has one (every harness but Antigravity),
+/// otherwise an object of the root's Antigravity named hooks, disabled ones
+/// included (pruning and repair must still see them). `None` when neither.
+pub fn manifest_hook_subtree(root: &serde_json::Value) -> Option<serde_json::Value> {
+    named_hook_subtree(root, false)
+}
+
+/// `manifest_hook_subtree` without named hooks set to `enabled: false`: the
+/// subtree that actually runs, for "is a hook active" checks.
+pub fn active_manifest_hook_subtree(root: &serde_json::Value) -> Option<serde_json::Value> {
+    named_hook_subtree(root, true)
+}
+
+/// Strips Impeccable entries from every Antigravity named hook in `root`
+/// with `strip` (the caller's `strip_impeccable_hook_entries`), entry by
+/// entry. An emptied event is dropped, a named hook left with no event is
+/// dropped, and everything else (other hooks, their `enabled`, non-hook
+/// keys) is kept as it was.
+pub fn strip_named_hooks(
+    root: &serde_json::Map<String, serde_json::Value>,
+    strip: impl Fn(Option<&serde_json::Value>) -> Vec<serde_json::Value>,
+) -> serde_json::Map<String, serde_json::Value> {
+    use serde_json::Value;
+    let mut out = serde_json::Map::new();
+    for (name, hook) in root {
+        let Some(fields) = hook.as_object().filter(|_| is_named_hook(hook)) else {
+            out.insert(name.clone(), hook.clone());
+            continue;
+        };
+        let mut next = serde_json::Map::new();
+        for (k, v) in fields {
+            if NAMED_HOOK_EVENTS.contains(&k.as_str()) && v.is_array() {
+                let kept = strip(Some(v));
+                if !kept.is_empty() {
+                    next.insert(k.clone(), Value::Array(kept));
+                }
+            } else {
+                next.insert(k.clone(), v.clone());
+            }
+        }
+        if next.keys().any(|k| NAMED_HOOK_EVENTS.contains(&k.as_str())) {
+            out.insert(name.clone(), Value::Object(next));
+        }
+    }
+    out
+}
+
+/// Merges a fresh Antigravity named-hook manifest into `existing`: strips
+/// Impeccable entries everywhere first, then appends each fresh hook's event
+/// entries to a surviving hook of the same name (keeping its `enabled` and
+/// any user entries) or inserts the fresh hook whole.
+pub fn merge_named_hooks(
+    existing: &serde_json::Map<String, serde_json::Value>,
+    fresh: &serde_json::Map<String, serde_json::Value>,
+    strip: impl Fn(Option<&serde_json::Value>) -> Vec<serde_json::Value>,
+) -> serde_json::Map<String, serde_json::Value> {
+    use serde_json::Value;
+    let mut merged = strip_named_hooks(existing, strip);
+    for (name, hook) in fresh {
+        // A user's `enabled: false` is their switch, not ours: keep it even
+        // when stripping our entries emptied (and dropped) that hook.
+        let disabled = existing.get(name).and_then(|h| h.get("enabled")) == Some(&Value::Bool(false));
+        if disabled {
+            if let (Some(Value::Object(current)), true) = (merged.get_mut(name), is_named_hook(hook)) {
+                current.insert("enabled".into(), Value::Bool(false));
+            }
+        }
+        match (merged.get_mut(name), hook) {
+            (Some(Value::Object(current)), Value::Object(added)) if is_named_hook(hook) => {
+                for (event, entries) in added {
+                    match (current.get_mut(event), entries) {
+                        (Some(Value::Array(have)), Value::Array(more)) => have.extend(more.iter().cloned()),
+                        _ => {
+                            current.insert(event.clone(), entries.clone());
+                        }
+                    }
+                }
+            }
+            _ => {
+                let mut added = hook.clone();
+                if disabled {
+                    if let Value::Object(fields) = &mut added {
+                        fields.insert("enabled".into(), Value::Bool(false));
+                    }
+                }
+                merged.insert(name.clone(), added);
+            }
+        }
+    }
+    merged
+}
+
+/// Moves a Cursor manifest's launcher-form `preToolUse` gate entry to the
+/// post-edit hook in place: the same launcher command with `hook-before-edit`
+/// swapped for `hook`, under `postToolUse` with the `^Write$` matcher. Other
+/// tools' entries are kept, an emptied `preToolUse` is dropped, and an
+/// existing Impeccable `postToolUse` entry is not duplicated. `None` when
+/// there is no gate, or when a gate entry is in the JS-era `.mjs` spelling
+/// (its script is gone; `impeccable hooks on` rewrites those). `doctor --fix`
+/// uses this; install/update and `hooks on` rebuild the manifest instead.
+pub fn migrate_cursor_gate_in_place(manifest: &serde_json::Value) -> Option<serde_json::Value> {
+    use serde_json::Value;
+    static GATE_VERB: Lazy<Regex> = Lazy::new(|| {
+        Regex::new(r#"(skills[/\\]+impeccable[/\\]+scripts[/\\]+impeccable(?:\.cmd|\.exe)?["']?\s+)hook-before-edit"#).unwrap()
+    });
+    if !cursor_manifest_has_retired_gate(manifest) {
+        return None;
+    }
+    let mut root = manifest.as_object()?.clone();
+    let mut hooks = root.get("hooks")?.as_object()?.clone();
+    let pre = hooks.get(CURSOR_RETIRED_HOOK_EVENT)?.as_array()?.clone();
+    let mut kept = Vec::new();
+    let mut moved: Option<(String, Value)> = None;
+    for entry in pre {
+        let command = entry.get("command").and_then(Value::as_str);
+        match command {
+            Some(c) if is_impeccable_hook_command(c) => {
+                if !is_launcher_hook_command(c) {
+                    return None;
+                }
+                if moved.is_none() {
+                    let timeout = entry.get("timeout").cloned().unwrap_or(Value::from(5));
+                    moved = Some((GATE_VERB.replace(c, "${1}hook").into_owned(), timeout));
+                }
+            }
+            _ => kept.push(entry),
+        }
+    }
+    // A gate nested somewhere other than a top-level `command` is not a
+    // shape any Impeccable writer produced; leave it to `hooks on`.
+    let (command, timeout) = moved?;
+    if kept.is_empty() {
+        hooks.remove(CURSOR_RETIRED_HOOK_EVENT);
+    } else {
+        hooks.insert(CURSOR_RETIRED_HOOK_EVENT.to_string(), Value::Array(kept));
+    }
+    let mut post = match hooks.get(CURSOR_HOOK_EVENT) {
+        Some(Value::Array(a)) => a.clone(),
+        _ => Vec::new(),
+    };
+    let has_post = post.iter().any(|e| {
+        e.get("command").and_then(Value::as_str).is_some_and(is_impeccable_hook_command)
+    });
+    if !has_post {
+        post.push(serde_json::json!({
+            "command": command,
+            "matcher": CURSOR_HOOK_MATCHER,
+            "timeout": timeout,
+        }));
+    }
+    hooks.insert(CURSOR_HOOK_EVENT.to_string(), Value::Array(post));
+    root.insert("hooks".to_string(), Value::Object(hooks));
+    Some(Value::Object(root))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -153,6 +442,7 @@ mod tests {
             "\"$(git rev-parse --show-toplevel)/.github/skills/impeccable/scripts/impeccable\" hook",
             "[ ! -f '/x/.claude/skills/impeccable/scripts/impeccable' ] || '/x/.claude/skills/impeccable/scripts/impeccable' hook",
             "if exist \".agents/skills/impeccable/scripts/impeccable.cmd\" (\".agents/skills/impeccable/scripts/impeccable.cmd\" hook & exit /b)",
+            r#"cmd /c if exist ".agents\skills\impeccable\scripts\impeccable.cmd" ".agents\skills\impeccable\scripts\impeccable.cmd" hook"#,
         ] {
             assert!(is_impeccable_hook_command(cmd), "{cmd}");
             assert!(is_design_hook_command(cmd), "{cmd}");
@@ -212,8 +502,92 @@ mod tests {
             hook_program_token(".agents/skills/impeccable/scripts/impeccable hook").as_deref(),
             Some(".agents/skills/impeccable/scripts/impeccable")
         );
+        assert_eq!(
+            hook_program_token(&windows_launcher_hook_command(r"C:\Users\a b\.agents\skills\impeccable\scripts\impeccable", "hook")).as_deref(),
+            Some("C:/Users/a b/.agents/skills/impeccable/scripts/impeccable.cmd")
+        );
         assert_eq!(hook_program_token("'/x/it'\\''s/.claude/skills/impeccable/scripts/impeccable' hook"), None);
         assert_eq!(hook_program_token("echo hi"), None);
+    }
+
+    #[test]
+    fn migrates_the_cursor_gate_in_place() {
+        let gate = serde_json::json!({"version": 1, "hooks": {
+            "preToolUse": [
+                {"command": "./audit.sh", "matcher": "Shell"},
+                {"command": "[ ! -f '/x/.cursor/skills/impeccable/scripts/impeccable' ] || '/x/.cursor/skills/impeccable/scripts/impeccable' hook-before-edit", "timeout": 7},
+            ],
+        }});
+        assert!(cursor_manifest_has_retired_gate(&gate));
+        let next = migrate_cursor_gate_in_place(&gate).unwrap();
+        assert_eq!(next, serde_json::json!({"version": 1, "hooks": {
+            "preToolUse": [{"command": "./audit.sh", "matcher": "Shell"}],
+            "postToolUse": [{
+                "command": "[ ! -f '/x/.cursor/skills/impeccable/scripts/impeccable' ] || '/x/.cursor/skills/impeccable/scripts/impeccable' hook",
+                "matcher": "^Write$",
+                "timeout": 7,
+            }],
+        }}));
+        assert!(!cursor_manifest_has_retired_gate(&next));
+        assert_eq!(migrate_cursor_gate_in_place(&next), None);
+        // The JS-era spelling has no launcher to keep; `hooks on` rewrites it.
+        let mjs = serde_json::json!({"hooks": {"preToolUse": [{"command": "node \".cursor/skills/impeccable/scripts/hook-before-edit.mjs\""}]}});
+        assert!(cursor_manifest_has_retired_gate(&mjs));
+        assert_eq!(migrate_cursor_gate_in_place(&mjs), None);
+        // An existing post-edit entry is not duplicated.
+        let both = serde_json::json!({"hooks": {
+            "preToolUse": [{"command": "\".cursor/skills/impeccable/scripts/impeccable\" hook-before-edit"}],
+            "postToolUse": [{"command": "\".cursor/skills/impeccable/scripts/impeccable\" hook", "matcher": "^Write$"}],
+        }});
+        let next = migrate_cursor_gate_in_place(&both).unwrap();
+        assert_eq!(next["hooks"].as_object().unwrap().len(), 1);
+        assert_eq!(next["hooks"]["postToolUse"].as_array().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn named_hook_subtree_is_shape_gated() {
+        let cmd = "\"../.agent/skills/impeccable/scripts/impeccable\" hook";
+        let m = serde_json::json!({
+            "impeccable": {"PostToolUse": [{"matcher": "write_to_file", "hooks": [{"type": "command", "command": cmd}]}]},
+            "off": {"enabled": false, "Stop": [{"type": "command", "command": cmd}]},
+            "permissions": {"allow": [cmd]},
+        });
+        assert!(is_named_hook_manifest(&m));
+        let all = manifest_hook_subtree(&m).unwrap();
+        assert!(all.get("impeccable").is_some() && all.get("off").is_some() && all.get("permissions").is_none());
+        let active = active_manifest_hook_subtree(&m).unwrap();
+        assert!(active.get("off").is_none());
+        // A Claude settings file with no `hooks` key is not a named-hook
+        // manifest, even when a permission names the launcher.
+        let claude = serde_json::json!({"permissions": {"allow": [cmd]}});
+        assert!(!is_named_hook_manifest(&claude));
+        assert_eq!(manifest_hook_subtree(&claude), None);
+        assert_eq!(manifest_hook_subtree(&serde_json::json!({"hooks": {"Stop": []}})), Some(serde_json::json!({"Stop": []})));
+    }
+
+    #[test]
+    fn strip_and_merge_named_hooks_keep_user_entries() {
+        let ours = serde_json::json!({"type": "command", "command": "\"../.agent/skills/impeccable/scripts/impeccable\" hook"});
+        let strip = |v: Option<&serde_json::Value>| -> Vec<serde_json::Value> {
+            v.and_then(|v| v.as_array()).map(|a| a.iter().filter(|e| !value_has_impeccable_hook_marker(e)).cloned().collect()).unwrap_or_default()
+        };
+        let existing = serde_json::json!({
+            "impeccable": {"enabled": false, "Stop": [ours.clone(), {"type": "command", "command": "./mine.sh"}]},
+            "lint": {"PostToolUse": [{"matcher": "write_to_file", "hooks": [{"type": "command", "command": "./lint.sh"}]}]},
+            "only-ours": {"Stop": [ours.clone()]},
+            "settings": {"x": 1},
+        });
+        let stripped = strip_named_hooks(existing.as_object().unwrap(), strip);
+        assert_eq!(serde_json::Value::Object(stripped.clone()), serde_json::json!({
+            "impeccable": {"enabled": false, "Stop": [{"type": "command", "command": "./mine.sh"}]},
+            "lint": {"PostToolUse": [{"matcher": "write_to_file", "hooks": [{"type": "command", "command": "./lint.sh"}]}]},
+            "settings": {"x": 1},
+        }));
+        let fresh = serde_json::json!({"impeccable": {"Stop": [ours.clone()]}});
+        let merged = merge_named_hooks(existing.as_object().unwrap(), fresh.as_object().unwrap(), strip);
+        assert_eq!(merged["impeccable"], serde_json::json!({"enabled": false, "Stop": [{"type": "command", "command": "./mine.sh"}, ours]}));
+        assert!(merged.get("only-ours").is_none());
+        assert_eq!(merged["lint"], existing["lint"]);
     }
 
     #[test]
@@ -291,11 +665,15 @@ pub fn strip_json_comments(text: &str) -> (String, bool) {
     (out, stripped)
 }
 
-/// Parses a hook manifest that may carry comments. `None` when it is not JSON
-/// even after the comments are removed.
+/// Parses a hook manifest that may be empty/whitespace or carry JSONC comments
+/// and trailing commas (the dialect Gemini CLI reads its `settings.json` in).
+/// `None` when it is not valid JSON even after JSONC normalization.
 pub fn parse_manifest_jsonc(text: &str) -> Option<(serde_json::Value, bool)> {
-    let (stripped, had_comments) = strip_json_comments(text);
-    serde_json::from_str(&stripped).ok().map(|v| (v, had_comments))
+    let (stripped, had_jsonc) = impeccable_common::jsonc::strip_jsonc(text).ok()?;
+    if stripped.trim().is_empty() {
+        return Some((serde_json::json!({}), had_jsonc));
+    }
+    serde_json::from_str(&stripped).ok().map(|v| (v, had_jsonc))
 }
 
 #[cfg(test)]

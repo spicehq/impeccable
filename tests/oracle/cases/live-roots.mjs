@@ -1,8 +1,8 @@
 /**
  * `impeccable live` (boot) and `live-inject` corpus: root resolution
  * (roots.json + repo pointer), config checks, framework injection.
- * Boot cases stop at config_missing so no helper server is spawned; the one
- * full boot (`live-boot-full-cycle`) stops its server in a final step.
+ * Full boot cases stop their helper server in a final step; other boot
+ * cases stop at config_missing without spawning a helper.
  */
 import { LIVE_FILES, fakeGit, rm, write } from '../live-helpers.mjs';
 
@@ -14,8 +14,12 @@ const PORT_NORM = [
   ['Stopped live server on port \\d+\\.', 'g', 'Stopped live server on port <PORT>.'],
 ];
 
+const CSP_UNKNOWN_REFERENCE_HTML = '<!DOCTYPE html>\n<html>\n<head>\n<meta http-equiv="Content-Security-Policy" content="img-src https://a.example/?a&b; script-src \'self\'" />\n</head>\n<body>\n<h1>Hi</h1>\n</body>\n</html>\n';
+const CSP_QUOTE_STYLES_HTML = '<!DOCTYPE html>\n<html>\n<head>\n<meta http-equiv="Content-Security-Policy" content=\'script-src &#39;self&#39; https://a.example; object-src &#x27;none&#x27;\' />\n<meta http-equiv="Content-Security-Policy" content="script-src https://example.com/a~" />\n</head>\n<body>\n<h1>Hi</h1>\n</body>\n</html>\n';
+
 export default [
   // --- live.mjs (boot) ---
+  { id: 'live-boot-empty-folder', verb: 'live', args: ['--allow-missing-context', '--dev-url', '--auto-config'], files: F },
   { id: 'live-help', verb: 'live', workspace: 'live-html', args: ['--help'] },
   { id: 'live-target-missing-value', verb: 'live', workspace: 'live-html', args: ['--target'] },
   { id: 'live-boot-html-config-missing', verb: 'live', workspace: 'live-html', setup: (ws) => rm(ws, CFG), files: F },
@@ -24,6 +28,20 @@ export default [
   { id: 'live-boot-context-missing-product', verb: 'live', workspace: 'live-vite', setup: (ws) => { rm(ws, 'PRODUCT.md'); }, files: F },
   { id: 'live-boot-context-missing-design-empty', verb: 'live', workspace: 'live-vite', setup: (ws) => { write(ws, 'DESIGN.md', ''); }, files: F },
   { id: 'live-boot-context-missing-both', verb: 'live', workspace: 'live-vite', setup: (ws) => { rm(ws, 'PRODUCT.md'); rm(ws, 'DESIGN.md'); }, files: F },
+  // #1022: live resolves the pair through the same resolver as `impeccable
+  // context`, so IMPECCABLE_CONTEXT_DIR works when the documents live outside
+  // the app tree. Boot proceeds to the config gate instead of context_missing.
+  {
+    id: 'live-boot-context-dir-override', verb: 'live', workspace: 'live-vite', files: F,
+    setup: (ws) => {
+      rm(ws, CFG);
+      rm(ws, 'PRODUCT.md');
+      rm(ws, 'DESIGN.md');
+      write(ws, 'governance/context/PRODUCT.md', '# Elsewhere\n\n<!-- impeccable:product-schema 1 -->\n\n## Platform\n\nweb\n\n## Positioning\nFound through IMPECCABLE_CONTEXT_DIR.\n');
+      write(ws, 'governance/context/DESIGN.md', '# Design: Elsewhere\n\n## Colors\n- **Ink** (#111): Text.\n');
+    },
+    env: { IMPECCABLE_CONTEXT_DIR: '<WS>/governance/context' },
+  },
   { id: 'live-boot-config-invalid-json', verb: 'live', workspace: 'live-html', setup: (ws) => write(ws, CFG, '{ nope'), files: F },
   { id: 'live-boot-config-invalid-schema', verb: 'live', workspace: 'live-html', setup: (ws) => write(ws, CFG, JSON.stringify({ files: ['index.html'], insertBefore: '</body>', commentSyntax: 'vue' })), files: F },
   { id: 'live-boot-sveltekit-config-missing', verb: 'live', workspace: 'live-sveltekit', setup: (ws) => rm(ws, CFG), files: F },
@@ -55,11 +73,35 @@ export default [
     id: 'live-boot-full-cycle', verb: 'live', workspace: 'live-html', files: [...F, 'index.html', 'public/**'], normalize: PORT_NORM,
     steps: [{ verb: 'live' }, { verb: 'live-inject', args: ['--check'] }, { verb: 'live-server', args: ['stop'] }],
   },
+  {
+    id: 'live-boot-no-dev-server-static', verb: 'live', workspace: 'live-html',
+    files: [...F, 'index.html', 'pages/**'], normalize: PORT_NORM,
+    env: { IMPECCABLE_DEV_URL_CANDIDATES: 'http://127.0.0.1:1' },
+    setup: (ws) => {
+      rm(ws, 'package.json');
+      write(ws, 'pages/about us.html', '<html><body>About</body></html>\n');
+      write(ws, CFG, JSON.stringify({ files: ['index.html', 'pages/about us.html'], insertBefore: '</body>', commentSyntax: 'html', cspChecked: true }));
+    },
+    steps: [{ args: ['--allow-missing-context', '--dev-url'] }, { verb: 'live-server', args: ['stop'] }],
+  },
+  {
+    id: 'live-boot-no-dev-server-dev-script', verb: 'live', workspace: 'live-html',
+    files: [...F, 'index.html'], normalize: PORT_NORM,
+    env: { IMPECCABLE_DEV_URL_CANDIDATES: 'http://127.0.0.1:1' },
+    setup: (ws) => write(ws, 'package.json', JSON.stringify({ name: 'oracle-dev-script', scripts: { dev: 'vite' } })),
+    steps: [{ args: ['--allow-missing-context', '--dev-url'] }, { verb: 'live-server', args: ['stop'] }],
+  },
+  {
+    id: 'live-server-background-static-subdir', verb: 'live-server', workspace: 'live-workspaces', cwd: 'static-mock', normalize: PORT_NORM,
+    setup: (ws) => { fakeGit(ws); rm(ws, 'apps/admin'); write(ws, 'static-mock/index.html', '<!doctype html><title>mock</title><main><h1>Mock</h1></main>\n'); },
+    steps: [{ args: ['--background'] }, { args: ['stop', '--keep-inject'] }],
+  },
 
   // --- live-inject.mjs ---
   { id: 'live-inject-help', verb: 'live-inject', workspace: 'live-html', args: ['--help'] },
   { id: 'live-inject-check-ok', verb: 'live-inject', workspace: 'live-html', args: ['--check'] },
   { id: 'live-inject-check-missing', verb: 'live-inject', workspace: 'live-vite', args: ['--check'], setup: (ws) => rm(ws, CFG) },
+  { id: 'live-inject-check-auto-config-created', verb: 'live-inject', workspace: 'live-html', args: ['--check', '--auto-config'], setup: (ws) => rm(ws, CFG), files: [CFG, 'index.html'] },
   { id: 'live-inject-check-invalid-json', verb: 'live-inject', workspace: 'live-html', args: ['--check'], setup: (ws) => write(ws, CFG, '[1') },
   { id: 'live-inject-check-invalid-files', verb: 'live-inject', workspace: 'live-html', args: ['--check'], setup: (ws) => write(ws, CFG, JSON.stringify({ files: [], insertBefore: '</body>', commentSyntax: 'html' })) },
   { id: 'live-inject-check-invalid-anchor', verb: 'live-inject', workspace: 'live-html', args: ['--check'], setup: (ws) => write(ws, CFG, JSON.stringify({ files: ['index.html'], commentSyntax: 'html' })) },
@@ -88,6 +130,12 @@ export default [
     setup: (ws) => write(ws, 'index.html', '<!DOCTYPE html>\n<html>\n<head>\n<meta http-equiv="Content-Security-Policy" content="default-src \'self\'; script-src \'self\'">\n</head>\n<body>\n<h1 class="hero-title">Hi</h1>\n</body>\n</html>\n'),
     args: ['--port', '8412', '--token', 't'],
   },
+  // Issue #1125: a single-quoted content attribute with entity-encoded quotes, and a policy whose base64 marker holds `+`. The first case pins the patched file; the second pins that remove restores it byte for byte.
+  { id: 'live-inject-csp-meta-quote-styles', verb: 'live-inject', workspace: 'live-html', files: [...F, 'index.html'], setup: (ws) => write(ws, 'index.html', CSP_QUOTE_STYLES_HTML), args: ['--port', '8412', '--token', 't'] },
+  { id: 'live-inject-csp-meta-quote-styles-remove', verb: 'live-inject', workspace: 'live-html', files: [...F, 'index.html'], setup: (ws) => write(ws, 'index.html', CSP_QUOTE_STYLES_HTML), steps: [{ args: ['--port', '8412', '--token', 't'] }, { args: ['--remove'] }] },
+  // `&b;` is not an HTML named reference, so its `;` ends img-src: blob: joins img-src and the existing script-src gains the origin, with no second script-src. The second case pins the byte-identical remove.
+  { id: 'live-inject-csp-meta-unknown-reference', verb: 'live-inject', workspace: 'live-html', files: [...F, 'index.html'], setup: (ws) => write(ws, 'index.html', CSP_UNKNOWN_REFERENCE_HTML), args: ['--port', '8412', '--token', 't'] },
+  { id: 'live-inject-csp-meta-unknown-reference-remove', verb: 'live-inject', workspace: 'live-html', files: [...F, 'index.html'], setup: (ws) => write(ws, 'index.html', CSP_UNKNOWN_REFERENCE_HTML), steps: [{ args: ['--port', '8412', '--token', 't'] }, { args: ['--remove'] }] },
   { id: 'live-inject-next-jsx', verb: 'live-inject', workspace: 'live-next', files: [...F, 'app/**'], steps: [{ args: ['--port', '8412', '--token', 't'] }, { args: ['--remove'] }] },
   { id: 'live-inject-astro-inline', verb: 'live-inject', workspace: 'live-astro', files: [...F, 'src/**'], steps: [{ args: ['--port', '8412', '--token', 't'] }, { args: ['--remove'] }] },
   { id: 'live-inject-sveltekit-adapter', verb: 'live-inject', workspace: 'live-sveltekit', files: [...F, 'src/**'], steps: [{ args: ['--port', '8412', '--token', 't'] }, { args: ['--port', '8412', '--token', 't'] }, { args: ['--remove'] }, { args: ['--remove'] }] },

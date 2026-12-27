@@ -49,8 +49,11 @@ macro_rules! page_js {
 
 page_js![
     "00-header.js",
+    "05-natives.js",
     "10-probe.js",
+    "12-query.js",
     "15-snapshot.js",
+    "16-instrument-facts.js",
     "30-scan-common.js",
     "35-visual.js",
     "40-overlay.js",
@@ -77,7 +80,9 @@ fn src(name: &str) -> Cow<'static, str> {
 /// `@@WASM@@` the embedded module + synchronous instantiation.
 const ORDER: &[&str] = &[
     "00-header.js",
+    "05-natives.js",
     "10-probe.js",
+    "12-query.js",
     "15-snapshot.js",
     "@@GLUE@@",
     "@@WASM@@",
@@ -93,8 +98,13 @@ const ORDER: &[&str] = &[
 /// (the module ships beside it as `core_bg.wasm`; no base64: the offscreen
 /// document fetches it) + the scan plumbing and visual-contrast orchestration
 /// + the offscreen session protocol.
-const EXT_SNAPSHOT: &[&str] = &["15-snapshot.js"];
-const EXT_OVERLAY: &[&str] = &["40-overlay.js"];
+/// `05-natives.js` is left out of the snapshot piece on purpose: a content
+/// script already has its own globals, and in Firefox its `window` is an Xray
+/// view of the page's, so natives built there throw on every capture.
+/// `16-instrument-facts.js` (the align instrument's geometry) rides here and
+/// stays out of the in-page bundle's `ORDER`, which never measures.
+const EXT_SNAPSHOT: &[&str] = &["12-query.js", "15-snapshot.js", "16-instrument-facts.js"];
+const EXT_OVERLAY: &[&str] = &["12-query.js", "40-overlay.js"];
 const EXT_CORE: &[&str] = &["@@GLUE@@", "@@LOADER@@", "30-scan-common.js", "35-visual.js", "60-offscreen.js"];
 
 fn push_glue(out: &mut String, glue_js: &str) {
@@ -262,12 +272,16 @@ pub fn check_capture_contract() -> Result<(), String> {
 pub fn registry_json() -> String {
     let rows: Vec<serde_json::Value> = impeccable_core::registry::all_antipatterns()
         .map(|ap| {
-            serde_json::json!({
+            let mut row = serde_json::json!({
                 "id": ap.id,
                 "name": ap.name,
                 "category": ap.category,
                 "description": ap.description,
-            })
+            });
+            if let Some(severity) = ap.severity {
+                row["severity"] = serde_json::json!(severity);
+            }
+            row
         })
         .collect();
     let mut s = serde_json::to_string_pretty(&rows).expect("registry json");
@@ -412,12 +426,33 @@ mod tests {
             assert!(js.ends_with("})();\n"), "{what}");
         }
         assert!(ext.snapshot_js.contains("window.__impeccableSnapshot = __impeccableSnapshot;"));
+        assert!(ext.snapshot_js.contains("__impeccableSnapshot.instrumentFacts = function (cap) {"));
         assert!(ext.overlay_js.contains("window.__impeccableCreateOverlay = createImpeccableOverlay;"));
         assert!(ext.core_js.contains("chrome.runtime.getURL('detector/core_bg.wasm')"));
         // The offscreen core fetches its module; nothing is base64 in there.
         assert!(!ext.core_js.contains("__IMPECCABLE_WASM_B64"));
         assert_eq!(ext.core_bg_wasm, vec![0, 97, 115, 109]);
         assert_eq!(ext.antipatterns_json, "[]\n");
+    }
+
+    /// The extension's content scripts already run with their own globals,
+    /// and in Firefox a content script's `window` is an Xray wrapper of the
+    /// page's: natives built from it throw (`Permission denied to access
+    /// property Symbol.iterator`) and every extension capture failed. So the
+    /// page-world natives file stays out of every extension piece.
+    #[test]
+    fn extension_pieces_leave_out_the_page_world_natives() {
+        let natives = page_js("05-natives.js").unwrap();
+        for parts in [EXT_SNAPSHOT, EXT_OVERLAY, EXT_CORE] {
+            assert!(!parts.contains(&"05-natives.js"), "{parts:?}");
+        }
+        let ext = extension_pieces("const glue = 1;\n", &[0, 97, 115, 109], "[]\n");
+        for js in [&ext.snapshot_js, &ext.overlay_js, &ext.core_js] {
+            assert!(!js.contains(natives));
+            assert!(!js.contains("__impeccableBuildNatives"));
+        }
+        // The in-page bundle still carries it.
+        assert!(in_page_bundle("const glue = 1;\n", &[0, 97, 115, 109]).contains(natives));
     }
 
     #[test]
@@ -433,6 +468,8 @@ mod tests {
         let rows: Vec<serde_json::Value> = serde_json::from_str(&json).expect("valid json");
         assert_eq!(rows.len(), impeccable_core::registry::all_antipatterns().count());
         for row in &rows {
+            let ap = impeccable_core::registry::get_antipattern(row["id"].as_str().unwrap()).unwrap();
+            assert_eq!(row.get("severity").and_then(|v| v.as_str()), ap.severity);
             for key in ["id", "name", "category", "description"] {
                 assert!(row.get(key).is_some(), "row missing {key}: {row}");
             }

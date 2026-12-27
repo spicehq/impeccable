@@ -20,6 +20,8 @@ import { detectProvider, getModel, hasKey, resolveModelList, PROVIDERS } from '.
 import { assertNewWorkLifecycle } from '../skill-behavior/assertions.mjs';
 import { PRODUCT_MD_SAMPLE, DESIGN_MD_SAMPLE as ORIGINAL_DESIGN, CASE_STUDY_ANSWER } from '../skill-behavior/fixtures.mjs';
 import { prepareBrowser } from './browser.mjs';
+import { EXISTING_PAGE } from './fixtures.mjs';
+import { assertBolderArtifact } from './scope.mjs';
 import { assertCompleted, assertFreshCaptures, assertDocumentationArtifacts } from './assertions.mjs';
 
 const DESIGN_MD_SAMPLE = ORIGINAL_DESIGN.replace(/GT Sectra \(commercial\)/g, 'Georgia (system)').replace(/JetBrains Mono/g, 'monospace').replace(/Inter/g, 'Arial');
@@ -53,19 +55,8 @@ BORING_BEIGE_CARDS. Quiet beige panels, timid scale, rounded cards everywhere.
 Warm gray background with a muted tan accent.
 `;
 
-const EXISTING_PAGE = `<!doctype html>
-<html><head><style>
-:root { --legacy-beige: #e8e1d5; --legacy-tan: #a78969; }
-body { background: var(--legacy-beige); color: #3c3833; font-family: Arial, sans-serif; }
-.card { border: 1px solid #cfc5b6; border-radius: 18px; padding: 24px; }
-</style></head><body>
-<header data-untouched="header"><a href="/">Harbor Desk</a></header>
-<main><section id="case-study" class="card"><h1>Harbor Desk</h1><p>Challenge. Approach. Outcome.</p><p>Image placeholder</p></section></main>
-<footer data-untouched="footer">Operational since 1987</footer>
-</body></html>`;
-
 // Deliberately broken enough that any honest critique lists three or more
-// Priority Issues, so the run cannot reach the "fewer than 3" skip branch by
+// findings, so the run cannot reach the "fewer than 3" skip branch by
 // merit. Low contrast, an icon-tile stack, a kicker over the heading, dead
 // hierarchy, and a placeholder CTA.
 const FLAWED_PAGE = `<!doctype html>
@@ -240,9 +231,7 @@ for (const modelId of process.env.IMPECCABLE_SKILL_BEHAVIOR_MODELS ? resolveMode
         assert.ok(implementation >= 0, `refinement did not write current.html.\n${workflowTraceMessage(trace)}`);
         assertFreshCaptures(trace, workspace, 'current.html');
         const artifact = fs.readFileSync(path.join(workspace, 'current.html'), 'utf8');
-        assert.match(artifact, /data-untouched="header"/);
-        assert.match(artifact, /data-untouched="footer"/);
-        assert.match(artifact, /id="case-study"/);
+        await assertBolderArtifact(EXISTING_PAGE, artifact);
       } finally {
         cleanupWorkspace(workspace);
       }
@@ -274,6 +263,27 @@ for (const modelId of process.env.IMPECCABLE_SKILL_BEHAVIOR_MODELS ? resolveMode
         const allText = parts.filter((p) => p.kind === 'text').map((p) => p.value).join('\n');
         const reportPattern = /priority issue|heuristic|design health/i;
         assert.match(allText, reportPattern, `no report reached the user.\n${workflowTraceMessage(trace)}`);
+
+        // The plain-language reply: findings in named groups and a health heading, with no
+        // finding IDs or severity codes in chat (those live only in the saved reference block).
+        assert.match(allText, /^#{2,4}\s*(Fix first|Worth fixing|Polish)\b/im, `the reply has no Fix first / Worth fixing / Polish group.\n${workflowTraceMessage(trace)}`);
+        assert.match(allText, /^#{2,4}\s*Design health\b/im, `the reply has no Design health heading.\n${workflowTraceMessage(trace)}`);
+        const codes = allText.match(/\b(?:F\d{1,2}|P[0-3])\b/g);
+        assert.ok(!codes, `finding IDs or severity codes reached chat: ${[...new Set(codes ?? [])].join(', ')}\n${workflowTraceMessage(trace)}`);
+
+        // The saved snapshot keeps the reference block polish and the next critique match on,
+        // and its severity counts agree with the All Findings rows.
+        const critiqueDir = path.join(workspace, '.impeccable', 'critique');
+        const saved = fs.existsSync(critiqueDir) ? fs.readdirSync(critiqueDir).filter((f) => f.endsWith('.md')) : [];
+        assert.equal(saved.length, 1, `expected one saved critique snapshot, found ${saved.length}.\n${workflowTraceMessage(trace)}`);
+        const snapshot = fs.readFileSync(path.join(critiqueDir, saved[0]), 'utf8');
+        const table = snapshot.split(/^#### All Findings[ \t]*$/m)[1]?.split(/^#### /m)[0] ?? '';
+        const severities = [...table.matchAll(/^\|\s*F\d+\s*\|\s*(P[0-3])\s*\|/gm)].map((m) => m[1]);
+        assert.ok(severities.length >= 3, `the saved snapshot's All Findings table has ${severities.length} rows.\n${snapshot}`);
+        for (const n of [0, 1, 2, 3]) {
+          const recorded = Number(snapshot.match(new RegExp(`^p${n}_count:\\s*(\\d+)`, 'm'))?.[1] ?? 0);
+          assert.equal(recorded, severities.filter((p) => p === `P${n}`).length, `p${n}_count disagrees with the All Findings rows.\n${snapshot}`);
+        }
 
         const askIndex = parts.findIndex((p) => p.kind === 'tool' && p.value === 'ask_user_question');
         const skipped = /Questions skipped:/i.test(allText);

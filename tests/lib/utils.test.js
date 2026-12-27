@@ -620,7 +620,7 @@ describe('replacePlaceholders', () => {
 
   test('should replace {{ask_instruction}} with provider-specific value', () => {
     const result = replacePlaceholders('{{ask_instruction}}', 'claude-code');
-    expect(result).toBe('STOP and call the AskUserQuestion tool to clarify.');
+    expect(result).toBe('Ask with the AskUserQuestion tool and wait for the answer before continuing.');
 
     const cursorResult = replacePlaceholders('{{ask_instruction}}', 'cursor');
     expect(cursorResult).toBe('Ask the user directly to clarify what you cannot infer.');
@@ -652,7 +652,7 @@ describe('replacePlaceholders', () => {
 
   test('should replace multiple placeholders in the same string', () => {
     const result = replacePlaceholders('{{model}} uses {{config_file}} and {{ask_instruction}}', 'claude-code');
-    expect(result).toBe('Claude uses CLAUDE.md and STOP and call the AskUserQuestion tool to clarify.');
+    expect(result).toBe('Claude uses CLAUDE.md and Ask with the AskUserQuestion tool and wait for the answer before continuing.');
   });
 
   test('should replace multiple occurrences of the same placeholder', () => {
@@ -680,6 +680,25 @@ describe('replacePlaceholders', () => {
     expect(result).toContain('Use `$impeccable polish` next.');
     expect(result).toContain('.github/hooks/impeccable.json');
     expect(result).toContain('.codex/skills/impeccable/scripts/context.mjs');
+    expect(result).toContain('https://example.com/impeccable');
+  });
+
+  test('should replace Pi command invocations with /skill: without rewriting paths or URLs', () => {
+    const source = [
+      'Run /impeccable doctor.',
+      'Use `{{command_prefix}}impeccable polish` next.',
+      'Available: {{available_commands}}',
+      '.pi/skills/impeccable/scripts/impeccable context',
+      'https://example.com/impeccable',
+    ].join('\n');
+
+    const result = replacePlaceholders(source, 'pi', [], ['impeccable']);
+
+    expect(result).toContain('Run /skill:impeccable doctor.');
+    expect(result).toContain('Use `/skill:impeccable polish` next.');
+    expect(result).toContain('/skill:impeccable audit');
+    expect(result).not.toContain('/skill:skill:');
+    expect(result).toContain('.pi/skills/impeccable/scripts/impeccable context');
     expect(result).toContain('https://example.com/impeccable');
   });
 });
